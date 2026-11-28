@@ -63,8 +63,10 @@ func (d *GormDatabase) UpdateClient(client *model.Client) error {
 	return d.updateExisting(client)
 }
 
-// UpdateClientTokensLastUsed updates the last used timestamp of clients and
-// keeps the expires_at in sync.
+// UpdateClientTokensLastUsedAndExpiresAt updates the last used timestamp of
+// clients and keeps the expires_at in sync. Clients whose last used timestamp
+// is not yet due for a refresh (see Client.LastUsedRefreshInterval) are
+// skipped to avoid excessive writes.
 func (d *GormDatabase) UpdateClientTokensLastUsedAndExpiresAt(tokens []string, t *time.Time) error {
 	return d.DB.Transaction(func(tx *gorm.DB) error {
 		var clients []*model.Client
@@ -72,6 +74,9 @@ func (d *GormDatabase) UpdateClientTokensLastUsedAndExpiresAt(tokens []string, t
 			return err
 		}
 		for _, c := range clients {
+			if c.LastUsed != nil && !c.LastUsed.Add(c.LastUsedRefreshInterval()).Before(*t) {
+				continue
+			}
 			c.LastUsed = t
 			c.PopulateExpiresAt()
 			if err := tx.Model(c).Select("last_used", "expires_at").Updates(c).Error; err != nil {

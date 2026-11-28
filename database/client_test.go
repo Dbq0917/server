@@ -153,6 +153,48 @@ func (s *DatabaseSuite) TestClientExpiresAtMemoization() {
 	assert.Nil(s.T(), fetched.ExpiresAt)
 }
 
+func (s *DatabaseSuite) TestUpdateClientTokensLastUsedThrottled() {
+	user := &model.User{Name: "throttle", Pass: []byte{1}}
+	s.db.CreateUser(user)
+
+	freshShort := now.Add(-30 * time.Second) // within half of the 120s window
+	dueShort := now.Add(-61 * time.Second)   // past half of the 120s window
+	recent := now.Add(-time.Minute)          // within the 5 minute cap
+	stale := now.Add(-6 * time.Minute)       // past the 5 minute cap
+
+	clients := []*model.Client{
+		{UserID: user.ID, Token: "THROTTLE_FRESH_SHORT", Name: "fresh short", LastUsed: &freshShort, ExpiresAfterInactivitySeconds: 120},
+		{UserID: user.ID, Token: "THROTTLE_DUE_SHORT", Name: "due short", LastUsed: &dueShort, ExpiresAfterInactivitySeconds: 120},
+		{UserID: user.ID, Token: "THROTTLE_RECENT", Name: "recent", LastUsed: &recent},
+		{UserID: user.ID, Token: "THROTTLE_STALE", Name: "stale", LastUsed: &stale},
+		{UserID: user.ID, Token: "THROTTLE_FIRST_USE", Name: "first use", ExpiresAfterInactivitySeconds: 120},
+	}
+	tokens := make([]string, 0, len(clients))
+	for _, c := range clients {
+		require.NoError(s.T(), s.db.CreateClient(c))
+		tokens = append(tokens, c.Token)
+	}
+
+	assert.NoError(s.T(), s.db.UpdateClientTokensLastUsedAndExpiresAt(tokens, &now))
+
+	assertLastUsed := func(token string, expected time.Time) {
+		client, err := s.db.GetClientByToken(token)
+		if assert.NoError(s.T(), err) && assert.NotNil(s.T(), client) {
+			assert.Equal(s.T(), expected.Unix(), client.LastUsed.Unix(), "token %s", token)
+		}
+	}
+	assertLastUsed("THROTTLE_FRESH_SHORT", freshShort)
+	assertLastUsed("THROTTLE_DUE_SHORT", now)
+	assertLastUsed("THROTTLE_RECENT", recent)
+	assertLastUsed("THROTTLE_STALE", now)
+	assertLastUsed("THROTTLE_FIRST_USE", now)
+
+	updated, err := s.db.GetClientByToken("THROTTLE_DUE_SHORT")
+	if assert.NoError(s.T(), err) && assert.NotNil(s.T(), updated) && assert.NotNil(s.T(), updated.ExpiresAt) {
+		assert.Equal(s.T(), now.Add(120*time.Second).Unix(), updated.ExpiresAt.Unix())
+	}
+}
+
 func (s *DatabaseSuite) TestClientSelectHidesExpired() {
 	user := &model.User{Name: "predicate", Pass: []byte{1}}
 	s.db.CreateUser(user)

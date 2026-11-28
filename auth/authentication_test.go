@@ -136,6 +136,36 @@ func (s *AuthenticationSuite) assertQueryRequest(key, value string, f fMiddlewar
 	return ctx
 }
 
+func (s *AuthenticationSuite) TestClientTokenLastUsedRefresh() {
+	now := timeNow()
+	fresh := now.Add(-30 * time.Second) // within half of the 120s window
+	due := now.Add(-61 * time.Second)   // past half of the 120s window
+
+	user, err := s.DB.GetUserByName("existing")
+	require.NoError(s.T(), err)
+
+	require.NoError(s.T(), s.DB.CreateClient(&model.Client{
+		Token: "clienttoken_short_fresh", Name: "short fresh", UserID: user.ID,
+		LastUsed: &fresh, ExpiresAfterInactivitySeconds: 120,
+	}))
+	require.NoError(s.T(), s.DB.CreateClient(&model.Client{
+		Token: "clienttoken_short_due", Name: "short due", UserID: user.ID,
+		LastUsed: &due, ExpiresAfterInactivitySeconds: 120,
+	}))
+
+	s.assertQueryRequest("token", "clienttoken_short_fresh", s.auth.RequireClient, 200)
+	s.assertQueryRequest("token", "clienttoken_short_due", s.auth.RequireClient, 200)
+
+	freshClient, err := s.DB.GetClientByToken("clienttoken_short_fresh")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), fresh.Unix(), freshClient.LastUsed.Unix(), "fresh client must not be written")
+
+	dueClient, err := s.DB.GetClientByToken("clienttoken_short_due")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), now.Unix(), dueClient.LastUsed.Unix(), "due client must be refreshed")
+	assert.Equal(s.T(), now.Add(120*time.Second).Unix(), dueClient.ExpiresAt.Unix())
+}
+
 func (s *AuthenticationSuite) TestNothingProvided() {
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)

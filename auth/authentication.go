@@ -224,7 +224,7 @@ func (a *Auth) handleClient(checks ...func(*model.Client) (authState, error)) fu
 		RegisterClient(ctx, client)
 
 		now := timeNow()
-		if client.LastUsed == nil || client.LastUsed.Add(5*time.Minute).Before(now) {
+		if client.LastUsed == nil || client.LastUsed.Add(client.LastUsedRefreshInterval()).Before(now) {
 			if err := a.DB.UpdateClientTokensLastUsedAndExpiresAt([]string{client.Token}, &now); err != nil {
 				return authStateSkip, err
 			}
@@ -277,7 +277,7 @@ func (a *Auth) handleApplication(ctx *gin.Context) (authState, error) {
 	RegisterApplication(ctx, app)
 
 	now := timeNow()
-	if app.LastUsed == nil || app.LastUsed.Add(5*time.Minute).Before(now) {
+	if app.LastUsed == nil || app.LastUsed.Add(model.MaxLastUsedRefreshInterval).Before(now) {
 		if err := a.DB.UpdateApplicationTokenLastUsed(app.Token, &now); err != nil {
 			return authStateSkip, err
 		}

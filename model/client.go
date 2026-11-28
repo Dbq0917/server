@@ -56,6 +56,24 @@ func (c *Client) PopulateExpiresAt() {
 	c.ExpiresAt = c.calculateExpiresAt()
 }
 
+// MaxLastUsedRefreshInterval is the longest time a client token's last used
+// timestamp may go unpersisted while the token keeps being used.
+const MaxLastUsedRefreshInterval = 5 * time.Minute
+
+// LastUsedRefreshInterval returns the maximum age of the last used timestamp
+// before it has to be persisted again. For expiring clients the interval is
+// kept below half of the inactivity timeout so that an active client is
+// always refreshed before its expires_at passes.
+func (c *Client) LastUsedRefreshInterval() time.Duration {
+	if c.ExpiresAfterInactivitySeconds == 0 {
+		return MaxLastUsedRefreshInterval
+	}
+	if half := time.Duration(c.ExpiresAfterInactivitySeconds) * time.Second / 2; half < MaxLastUsedRefreshInterval {
+		return half
+	}
+	return MaxLastUsedRefreshInterval
+}
+
 func (c *Client) calculateExpiresAt() *time.Time {
 	if c.ExpiresAfterInactivitySeconds == 0 {
 		return nil

@@ -75,7 +75,10 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 		time.Duration(conf.Server.Stream.PingPeriodSeconds)*time.Second, 15*time.Second, conf.Server.Stream.AllowedOrigins,
 	)
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		// The sync interval has to stay well below the shortest inactivity
+		// timeout it keeps alive; the per-token throttling inside the update
+		// keeps the write volume low.
+		ticker := time.NewTicker(30 * time.Second)
 		for range ticker.C {
 			connectedTokens := streamHandler.CollectConnectedClientTokens()
 			now := time.Now()
