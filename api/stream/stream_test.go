@@ -176,6 +176,85 @@ func TestCloseClientOnNotReading(t *testing.T) {
 	assert.Empty(t, clients(api, 1))
 }
 
+func TestEnqueueClosesClientWhenOutgoingQueueIsFull(t *testing.T) {
+	mode.Set(mode.TestDev)
+	defer leaktest.CheckTimeout(t, 5*time.Second)()
+
+	upgraded := make(chan *websocket.Conn, 1)
+	upgrader := newUpgrader(nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		assert.Nil(t, err)
+		upgraded <- conn
+	}))
+	defer server.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL(server.URL), nil)
+	assert.Nil(t, err)
+	defer ws.Close()
+
+	serverConn := <-upgraded
+	defer serverConn.Close()
+
+	api := New(time.Hour, time.Hour, nil)
+	defer api.Close()
+	c := newClient(serverConn, 1, "customtoken", api.remove)
+	api.register(c)
+
+	// the write handler is not started, so the fixed size queue cannot be drained
+	for range maxPendingMessages {
+		c.enqueue(&model.MessageExternal{Message: "queued"})
+	}
+	assert.Len(t, c.write, maxPendingMessages)
+	assert.NotEmpty(t, clients(api, 1))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.enqueue(&model.MessageExternal{Message: "overflow"})
+	}()
+
+	select {
+	case <-done:
+		// enqueue must return immediately instead of blocking on the full queue
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "enqueue blocked because the outgoing queue is full")
+	}
+
+	select {
+	case <-c.closed:
+		// expected: the stalled client gets disconnected
+	default:
+		assert.Fail(t, "client should be closed when its outgoing queue is full")
+	}
+
+	// the connection is closed and a subsequent enqueue is a no-op
+	c.enqueue(&model.MessageExternal{Message: "after close"})
+}
+
+func TestNotifyDeliversBurstWhenClientReadsEventually(t *testing.T) {
+	mode.Set(mode.TestDev)
+
+	server, api := bootTestServer(staticUserID())
+	defer server.Close()
+	defer api.Close()
+
+	user := testClient(t, wsURL(server.URL))
+	defer user.conn.Close()
+
+	waitForConnectedClients(api, 1)
+
+	for i := range maxPendingMessages {
+		api.Notify(1, &model.MessageExternal{ID: uint(i + 1)})
+	}
+
+	for i := range maxPendingMessages {
+		user.expectMessage(&model.MessageExternal{ID: uint(i + 1)})
+	}
+
+	assert.NotEmpty(t, clients(api, 1))
+}
+
 func TestMessageDirectlyAfterConnect(t *testing.T) {
 	mode.Set(mode.Prod)
 	defer leaktest.Check(t)()

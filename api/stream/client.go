@@ -10,6 +10,11 @@ import (
 
 const (
 	writeWait = 2 * time.Second
+
+	// maxPendingMessages is the fixed number of outgoing messages that are buffered per
+	// connection. A client that does not read fast enough gets disconnected instead of
+	// letting its backlog grow without bound or blocking the notifier.
+	maxPendingMessages = 64
 )
 
 var ping = func(conn *websocket.Conn) error {
@@ -33,11 +38,28 @@ type client struct {
 func newClient(conn *websocket.Conn, userID uint, token string, onClose func(*client)) *client {
 	return &client{
 		conn:    conn,
-		write:   make(chan *model.MessageExternal, 1),
+		write:   make(chan *model.MessageExternal, maxPendingMessages),
 		closed:  make(chan struct{}),
 		userID:  userID,
 		token:   token,
 		onClose: onClose,
+	}
+}
+
+// enqueue hands a message to the client's outgoing queue. It never blocks: when the queue
+// is full the slow client is closed so that a stalled connection cannot stall message
+// delivery to other clients.
+func (c *client) enqueue(message *model.MessageExternal) {
+	select {
+	case c.write <- message:
+	case <-c.closed:
+	default:
+		log.Warn().
+			Uint("user_id", c.userID).
+			Str("token", c.token).
+			Int("pending", maxPendingMessages).
+			Msg("WebSocket client is not reading, closing the connection")
+		c.Close()
 	}
 }
 
