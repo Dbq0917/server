@@ -3555,20 +3555,22 @@ func TestServerClearExpiredRetained(t *testing.T) {
 }
 
 func TestServerClearExpiredClients(t *testing.T) {
-	s := New(nil)
+	s := newServer()
 	require.NotNil(t, s)
 
 	n := time.Now().Unix()
 
 	cl, _, _ := newTestClient()
-	cl.ID = "cl"
+	cl.ID = "cl-connected"
 	s.Clients.Add(cl)
 
 	// No Expiry
 	cl0, _, _ := newTestClient()
-	cl0.ID = "c0"
+	cl0.ID = "c0-no-expiry"
 	cl0.State.disconnected = n - 10
 	cl0.State.cancelOpen()
+	cl0.ops.info = s.Info
+	cl0.ops.hooks = s.hooks
 	cl0.Properties.ProtocolVersion = 5
 	cl0.Properties.Props.SessionExpiryInterval = 12
 	cl0.Properties.Props.SessionExpiryIntervalFlag = true
@@ -3576,28 +3578,131 @@ func TestServerClearExpiredClients(t *testing.T) {
 
 	// Normal Expiry
 	cl1, _, _ := newTestClient()
-	cl1.ID = "c1"
+	cl1.ID = "c1-expired"
 	cl1.State.disconnected = n - 10
 	cl1.State.cancelOpen()
+	cl1.ops.info = s.Info
+	cl1.ops.hooks = s.hooks
 	cl1.Properties.ProtocolVersion = 5
 	cl1.Properties.Props.SessionExpiryInterval = 8
 	cl1.Properties.Props.SessionExpiryIntervalFlag = true
 	s.Clients.Add(cl1)
 
-	// No Expiry, indefinite session
+	// No Expiry, session still well within its interval
 	cl2, _, _ := newTestClient()
-	cl2.ID = "c2"
+	cl2.ID = "c2-indefinite"
 	cl2.State.disconnected = n - 10
 	cl2.State.cancelOpen()
+	cl2.ops.info = s.Info
+	cl2.ops.hooks = s.hooks
 	cl2.Properties.ProtocolVersion = 5
-	cl2.Properties.Props.SessionExpiryInterval = 0
+	cl2.Properties.Props.SessionExpiryInterval = 3600
 	cl2.Properties.Props.SessionExpiryIntervalFlag = true
 	s.Clients.Add(cl2)
+
+	// Give the expiring client subscriptions and in-flight messages so we can
+	// assert the whole session is torn down, not just the clients map entry.
+	subs := []packets.Subscription{
+		{Filter: "a/b/c", Qos: 1},
+		{Filter: "d/+/f", Qos: 0},
+	}
+	for _, sub := range subs {
+		require.True(t, s.Topics.Subscribe(cl1.ID, sub))
+		cl1.State.Subscriptions.Add(sub.Filter, sub)
+		atomic.AddInt64(&s.Info.Subscriptions, 1)
+	}
+	cl1.State.Inflight.Set(packets.Packet{PacketID: 1, TopicName: "a/b/c", FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}})
+	atomic.AddInt64(&s.Info.Inflight, 1)
+	require.Equal(t, int64(2), atomic.LoadInt64(&s.Info.Subscriptions))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
 
 	require.Equal(t, 4, s.Clients.Len())
 
 	s.clearExpiredClients(n)
-	require.Equal(t, 2, s.Clients.Len())
+	require.Equal(t, 3, s.Clients.Len())
+
+	// The expired client session must be fully gone.
+	_, ok := s.Clients.Get(cl1.ID)
+	require.False(t, ok)
+	require.Equal(t, 0, cl1.State.Subscriptions.Len())
+	require.Equal(t, 0, cl1.State.Inflight.Len())
+	require.Empty(t, s.Topics.Subscribers("a/b/c").Subscriptions)
+	require.Empty(t, s.Topics.Subscribers("d/x/f").Subscriptions)
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Subscriptions))
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+
+	// Non-expired clients keep their sessions untouched.
+	retained, ok := s.Clients.Get(cl0.ID)
+	require.True(t, ok)
+	require.Same(t, cl0, retained)
+	retained, ok = s.Clients.Get(cl2.ID)
+	require.True(t, ok)
+	require.Same(t, cl2, retained)
+}
+
+// reconnectHook swaps the expiring client for a brand new session sharing the
+// same client id while clearExpiredClients is running, simulating a reconnect.
+type reconnectHook struct {
+	HookBase
+	server *Server
+	next   *Client
+}
+
+func (h *reconnectHook) ID() string { return "reconnect-on-expire" }
+
+func (h *reconnectHook) Provides(b byte) bool {
+	return bytes.Contains([]byte{OnClientExpired}, []byte{b})
+}
+
+func (h *reconnectHook) OnClientExpired(cl *Client) {
+	if cl == h.next {
+		return
+	}
+	h.server.Clients.Add(h.next)
+}
+
+func TestServerClearExpiredClientsSameIDReconnect(t *testing.T) {
+	s := New(nil)
+	require.NotNil(t, s)
+
+	n := time.Now().Unix()
+
+	expired := s.NewClient(nil, "t1", "same-id", false)
+	expired.ID = "same-id"
+	expired.State.disconnected = n - 10
+	expired.State.cancelOpen()
+	expired.Properties.ProtocolVersion = 5
+	expired.Properties.Props.SessionExpiryInterval = 8
+	expired.Properties.Props.SessionExpiryIntervalFlag = true
+	expiredSub := packets.Subscription{Filter: "old/filter", Qos: 1}
+	require.True(t, s.Topics.Subscribe(expired.ID, expiredSub))
+	expired.State.Subscriptions.Add(expiredSub.Filter, expiredSub)
+	atomic.AddInt64(&s.Info.Subscriptions, 1)
+	s.Clients.Add(expired)
+
+	// A fresh session reusing the same client id, with its own subscriptions.
+	reconnected := s.NewClient(nil, "t1", "same-id", false)
+	reconnected.ID = "same-id"
+	newSub := packets.Subscription{Filter: "new/filter", Qos: 1}
+	require.True(t, s.Topics.Subscribe(reconnected.ID, newSub))
+	reconnected.State.Subscriptions.Add(newSub.Filter, newSub)
+	atomic.AddInt64(&s.Info.Subscriptions, 1)
+
+	require.NoError(t, s.AddHook(&reconnectHook{server: s, next: reconnected}, nil))
+
+	s.clearExpiredClients(n)
+
+	current, ok := s.Clients.Get("same-id")
+	require.True(t, ok)
+	require.Same(t, reconnected, current)
+
+	// The new session must be untouched: old subscriptions removed, new ones kept.
+	require.Equal(t, 1, current.State.Subscriptions.Len())
+	_, ok = current.State.Subscriptions.Get("new/filter")
+	require.True(t, ok)
+	require.Empty(t, s.Topics.Subscribers("old/filter").Subscriptions)
+	require.Len(t, s.Topics.Subscribers("new/filter").Subscriptions, 1)
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Subscriptions))
 }
 
 func TestLoadServerInfoRestoreOnRestart(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -788,4 +789,115 @@ func TestIterKv(t *testing.T) {
 		return visitErr
 	})
 	require.ErrorIs(t, visitErr, err)
+}
+
+// TestExpiredSessionRowsRemovedAndNotReloaded verifies that expiring a
+// persistent session removes its in-memory subscriptions and in-flight
+// messages, decrements the counters and deletes the matching bolt rows in the
+// same sweep, so a fresh server reloading the store never resurrects them.
+func TestExpiredSessionRowsRemovedAndNotReloaded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "expired-session.bolt")
+
+	server := mqtt.New(nil)
+	store := new(Hook)
+	require.NoError(t, server.AddHook(store, &Options{Path: path}))
+
+	now := time.Now().Unix()
+
+	// Expired client with two filters and one in-flight message.
+	expired := server.NewClient(nil, "t1", "expired-client", false)
+	expired.Stop(packets.ErrServerShuttingDown)
+	expired.SetStopTimeForTest(now - 10)
+	expired.Properties.ProtocolVersion = 5
+	expired.Properties.Props.SessionExpiryInterval = 8
+	expired.Properties.Props.SessionExpiryIntervalFlag = true
+
+	filters := []string{"a/b/c", "d/+/f"}
+	for _, filter := range filters {
+		sub := packets.Subscription{Filter: filter, Qos: 1}
+		require.True(t, server.Topics.Subscribe(expired.ID, sub))
+		expired.State.Subscriptions.Add(filter, sub)
+		store.OnSubscribed(expired, packets.Packet{Filters: packets.Subscriptions{sub}}, []byte{1})
+		server.Info.Subscriptions++
+	}
+	inflight := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    1,
+		TopicName:   "a/b/c",
+	}
+	expired.State.Inflight.Set(inflight)
+	store.OnQosPublish(expired, inflight, now, 0)
+	server.Info.Inflight++
+	store.OnSessionEstablished(expired, packets.Packet{})
+	server.Clients.Add(expired)
+
+	// A still-valid session which must survive the sweep untouched.
+	survivor := server.NewClient(nil, "t1", "survivor", false)
+	survivor.Stop(packets.ErrServerShuttingDown)
+	survivor.SetStopTimeForTest(now - 10)
+	survivor.Properties.ProtocolVersion = 5
+	survivor.Properties.Props.SessionExpiryInterval = 3600
+	survivor.Properties.Props.SessionExpiryIntervalFlag = true
+	survivorSub := packets.Subscription{Filter: "keep/me", Qos: 0}
+	require.True(t, server.Topics.Subscribe(survivor.ID, survivorSub))
+	survivor.State.Subscriptions.Add(survivorSub.Filter, survivorSub)
+	store.OnSubscribed(survivor, packets.Packet{Filters: packets.Subscriptions{survivorSub}}, []byte{0})
+	server.Info.Subscriptions++
+	store.OnSessionEstablished(survivor, packets.Packet{})
+	server.Clients.Add(survivor)
+
+	server.ClearExpiredClientsForTest(now)
+
+	// In-memory session state must be fully gone in the same sweep.
+	_, ok := server.Clients.Get(expired.ID)
+	require.False(t, ok)
+	require.Equal(t, 0, expired.State.Subscriptions.Len())
+	require.Equal(t, 0, expired.State.Inflight.Len())
+	require.Empty(t, server.Topics.Subscribers("a/b/c").Subscriptions)
+	require.Empty(t, server.Topics.Subscribers("d/x/f").Subscriptions)
+	require.Len(t, server.Topics.Subscribers("keep/me").Subscriptions, 1)
+	require.Equal(t, int64(1), server.Info.Subscriptions)
+	require.Equal(t, int64(0), server.Info.Inflight)
+
+	// The bolt rows belonging to the expired session must be deleted as well.
+	storedSubs, err := store.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Len(t, storedSubs, 1)
+	require.Equal(t, survivor.ID, storedSubs[0].Client)
+
+	storedInflight, err := store.StoredInflightMessages()
+	require.NoError(t, err)
+	require.Empty(t, storedInflight)
+
+	storedClients, err := store.StoredClients()
+	require.NoError(t, err)
+	require.Len(t, storedClients, 1)
+	require.Equal(t, survivor.ID, storedClients[0].ID)
+
+	require.NoError(t, server.Close())
+
+	// Reload the same bolt file with a fresh server: nothing stale comes back.
+	reloaded := mqtt.New(nil)
+	reloadHook := new(Hook)
+	require.NoError(t, reloaded.AddHook(reloadHook, &Options{Path: path}))
+	require.NoError(t, reloaded.ReadStoreForTest())
+
+	_, ok = reloaded.Clients.Get(expired.ID)
+	require.False(t, ok)
+	reloadedSurvivor, ok := reloaded.Clients.Get(survivor.ID)
+	require.True(t, ok)
+	require.Equal(t, 1, reloadedSurvivor.State.Subscriptions.Len())
+	require.Empty(t, reloaded.Topics.Subscribers("a/b/c").Subscriptions)
+	require.Empty(t, reloaded.Topics.Subscribers("d/x/f").Subscriptions)
+	require.Len(t, reloaded.Topics.Subscribers("keep/me").Subscriptions, 1)
+
+	reloadedSubs, err := reloadHook.StoredSubscriptions()
+	require.NoError(t, err)
+	require.Len(t, reloadedSubs, 1)
+	require.Equal(t, survivor.ID, reloadedSubs[0].Client)
+	reloadedInflight, err := reloadHook.StoredInflightMessages()
+	require.NoError(t, err)
+	require.Empty(t, reloadedInflight)
+
+	require.NoError(t, reloaded.Close())
 }

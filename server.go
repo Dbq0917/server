@@ -1707,10 +1707,43 @@ func (s *Server) clearExpiredClients(dt int64) {
 		}
 
 		if disconnected+int64(expire) < dt {
+			// A new session may have reconnected with the same client id while we
+			// were iterating the snapshot. Make sure we are still looking at the
+			// expired session before tearing anything down.
+			if current, ok := s.Clients.Get(id); !ok || current != client || client.IsTakenOver() {
+				continue
+			}
+
+			// Remove the in-flight messages and subscriptions belonging to this
+			// session, alongside the client itself, so the topic tree, counters
+			// and persistent store do not retain rows for the deleted session.
 			s.hooks.OnClientExpired(client)
+			client.ClearInflights()
+			s.UnsubscribeClient(client)
+
+			// Re-check the identity: don't delete a fresh session which may have
+			// reconnected with the same client id during the teardown above.
+			if current, ok := s.Clients.Get(id); !ok || current != client {
+				continue
+			}
+
 			s.Clients.Delete(id) // [MQTT-4.1.0-2]
 		}
 	}
+}
+
+// ClearExpiredClientsForTest runs the expired session sweep. It exists solely
+// so external-package tests (e.g. the persistent storage hook suites) can drive
+// housekeeping without waiting for the internal one-second ticker.
+func (s *Server) ClearExpiredClientsForTest(dt int64) {
+	s.clearExpiredClients(dt)
+}
+
+// ReadStoreForTest restores state from the persistent store. It exists solely
+// so external-package tests (e.g. the persistent storage hook suites) can
+// simulate a broker restart reloading the store.
+func (s *Server) ReadStoreForTest() error {
+	return s.readStore()
 }
 
 // clearExpiredRetainedMessage deletes retained messages from topics if they have expired.

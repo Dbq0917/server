@@ -422,6 +422,12 @@ func (cl *Client) StopTime() int64 {
 	return atomic.LoadInt64(&cl.State.disconnected)
 }
 
+// SetStopTimeForTest overrides the recorded disconnect time. It exists solely
+// so external-package tests can construct sessions at a known expiry age.
+func (cl *Client) SetStopTimeForTest(unixTime int64) {
+	atomic.StoreInt64(&cl.State.disconnected, unixTime)
+}
+
 // Closed returns true if client connection is closed.
 func (cl *Client) Closed() bool {
 	return cl.State.open == nil || cl.State.open.Err() != nil
