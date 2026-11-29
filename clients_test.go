@@ -28,6 +28,10 @@ const pkInfo = "packet type %v, %s"
 var errClientStop = errors.New("test stop")
 
 func newTestClient() (cl *Client, r net.Conn, w net.Conn) {
+	return newTestClientWithWriteQueue(3)
+}
+
+func newTestClientWithWriteQueue(writeQueueSize int32) (cl *Client, r net.Conn, w net.Conn) {
 	r, w = net.Pipe()
 
 	cl = newClient(w, &ops{
@@ -39,7 +43,7 @@ func newTestClient() (cl *Client, r net.Conn, w net.Conn) {
 				ReceiveMaximum:             10,
 				MaximumInflight:            5,
 				TopicAliasMaximum:          10000,
-				MaximumClientWritesPending: 3,
+				MaximumClientWritesPending: writeQueueSize,
 				maximumPacketID:            10,
 			},
 		},

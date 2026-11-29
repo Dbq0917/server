@@ -1940,6 +1940,102 @@ func TestPublishToSubscribers(t *testing.T) {
 	require.True(t, ok)
 }
 
+func TestPublishToSubscribersSkipsOfflineSharedSubscribers(t *testing.T) {
+	s := newServer()
+	live1, r1, w1 := newTestClientWithWriteQueue(16)
+	live1.ID = "live-1"
+	live2, r2, w2 := newTestClientWithWriteQueue(16)
+	live2.ID = "live-2"
+	offline, _, w3 := newTestClient()
+	offline.ID = "offline"
+
+	for _, cl := range []*Client{live1, live2, offline} {
+		s.Clients.Add(cl)
+		require.True(t, s.Topics.Subscribe(cl.ID, packets.Subscription{
+			Filter: SharePrefix + "/group/a/b/c",
+			Qos:    1,
+		}))
+	}
+
+	r1Done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, r1)
+		close(r1Done)
+	}()
+	r2Done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, r2)
+		close(r2Done)
+	}()
+
+	offline.Stop(nil)
+	require.True(t, offline.Closed())
+
+	for i := 0; i < 10; i++ {
+		pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
+		s.publishToSubscribers(pk)
+	}
+
+	require.Zero(t, offline.State.Inflight.Len())
+	require.Equal(t, int32(5), atomic.LoadInt32(&offline.State.Inflight.sendQuota))
+	require.Equal(t, 5, live1.State.Inflight.Len())
+	require.Equal(t, 5, live2.State.Inflight.Len())
+
+	_ = w1.Close()
+	_ = w2.Close()
+	_ = w3.Close()
+	<-r1Done
+	<-r2Done
+}
+
+func TestPublishToSubscribersSharedFallbackWhenAllOffline(t *testing.T) {
+	s := newServer()
+	clients := make([]*Client, 0, 3)
+	for _, id := range []string{"offline-1", "offline-2", "offline-3"} {
+		cl, _, _ := newTestClient()
+		cl.ID = id
+		s.Clients.Add(cl)
+		require.True(t, s.Topics.Subscribe(cl.ID, packets.Subscription{
+			Filter: SharePrefix + "/group/a/b/c",
+			Qos:    1,
+		}))
+		clients = append(clients, cl)
+	}
+
+	for _, cl := range clients {
+		cl.Stop(nil)
+	}
+
+	pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
+	s.publishToSubscribers(pk)
+
+	inflight := 0
+	for _, cl := range clients {
+		inflight += cl.State.Inflight.Len()
+	}
+	require.Equal(t, 1, inflight)
+	require.Equal(t, 1, clients[0].State.Inflight.Len())
+}
+
+func TestPublishToSubscribersKeepsOfflineNormalDelivery(t *testing.T) {
+	s := newServer()
+	cl, _, _ := newTestClient()
+	cl.ID = "offline"
+	s.Clients.Add(cl)
+	require.True(t, s.Topics.Subscribe(cl.ID, packets.Subscription{
+		Filter: "a/b/c",
+		Qos:    1,
+	}))
+
+	cl.Stop(nil)
+
+	pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
+	s.publishToSubscribers(pk)
+
+	require.Equal(t, 1, cl.State.Inflight.Len())
+	require.Equal(t, int32(4), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+}
+
 func TestPublishToSubscribersMessageExpiryDelta(t *testing.T) {
 	s := newServer()
 	s.Options.Capabilities.MaximumMessageExpiryInterval = 86400

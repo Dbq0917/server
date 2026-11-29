@@ -5,6 +5,7 @@
 package mqtt
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -318,17 +319,42 @@ type Subscribers struct {
 
 // SelectShared returns one subscriber for each shared subscription group.
 func (s *Subscribers) SelectShared() {
-	s.SharedSelected = map[string]packets.Subscription{}
-	for _, subs := range s.Shared {
-		for client, sub := range subs {
-			cls, ok := s.SharedSelected[client]
-			if !ok {
-				cls = sub
-			}
+	s.selectShared(nil)
+}
 
-			s.SharedSelected[client] = cls.Merge(sub)
-			break
+// selectShared returns one subscriber for each shared subscription group. If
+// selector is provided, it chooses from the group's client ids; otherwise the
+// first client id in lexical order is used.
+func (s *Subscribers) selectShared(selector func(filter string, clients []string) string) {
+	s.SharedSelected = map[string]packets.Subscription{}
+	for filter, subs := range s.Shared {
+		clients := make([]string, 0, len(subs))
+		for client := range subs {
+			clients = append(clients, client)
 		}
+
+		if len(clients) == 0 {
+			continue
+		}
+
+		sort.Strings(clients)
+		client := ""
+		if selector != nil {
+			client = selector(filter, clients)
+		}
+
+		sub, ok := subs[client]
+		if !ok {
+			client = clients[0]
+			sub = subs[client]
+		}
+
+		cls, ok := s.SharedSelected[client]
+		if !ok {
+			cls = sub
+		}
+
+		s.SharedSelected[client] = cls.Merge(sub)
 	}
 }
 

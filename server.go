@@ -144,6 +144,7 @@ type Server struct {
 	Log          *slog.Logger         // minimal no-alloc logger
 	hooks        *Hooks               // hooks contains hooks for extra functionality such as auth and persistent storage
 	inlineClient *Client              // inlineClient is a special client used for inline subscriptions and inline Publish
+	sharedCursor uint64               // cursor for selecting the next online shared subscription client
 }
 
 // loop contains interval tickers for the system events loop.
@@ -1002,7 +1003,7 @@ func (s *Server) publishToSubscribers(pk packets.Packet) {
 	if len(subscribers.Shared) > 0 {
 		subscribers = s.hooks.OnSelectSubscribers(subscribers, pk)
 		if len(subscribers.SharedSelected) == 0 {
-			subscribers.SelectShared()
+			subscribers.selectShared(s.selectSharedClient)
 		}
 		subscribers.MergeSharedSelected()
 	}
@@ -1019,6 +1020,39 @@ func (s *Server) publishToSubscribers(pk packets.Packet) {
 			}
 		}
 	}
+}
+
+// selectSharedClient chooses the next online subscriber for a shared group.
+// Offline subscribers are excluded while any subscriber is online. If every
+// subscriber is offline, the first client id is returned so the message still
+// has a stable session to land in.
+func (s *Server) selectSharedClient(_ string, clients []string) string {
+	online := make([]string, 0, len(clients))
+	fallback := ""
+	for _, id := range clients {
+		cl, ok := s.Clients.Get(id)
+		if !ok {
+			continue
+		}
+
+		if fallback == "" {
+			fallback = id
+		}
+
+		if cl.Net.Conn != nil && !cl.Closed() {
+			online = append(online, id)
+		}
+	}
+
+	if len(online) == 0 {
+		if fallback != "" {
+			return fallback
+		}
+		return clients[0]
+	}
+
+	next := atomic.AddUint64(&s.sharedCursor, 1) - 1
+	return online[next%uint64(len(online))]
 }
 
 func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packets.Packet) (packets.Packet, error) {
