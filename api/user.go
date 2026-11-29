@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,7 @@ type UserDatabase interface {
 	GetUsers() ([]*model.User, error)
 	GetUserByID(id uint) (*model.User, error)
 	GetUserByName(name string) (*model.User, error)
+	GetApplicationsByUser(userID uint) ([]*model.Application, error)
 	DeleteUserByID(id uint) error
 	UpdateUser(user *model.User) error
 	CreateUser(user *model.User) error
@@ -63,6 +65,7 @@ type UserAPI struct {
 	PasswordStrength   int
 	UserChangeNotifier *UserChangeNotifier
 	Registration       bool
+	ImageDir           string
 }
 
 // GetUsers returns all the users
@@ -344,7 +347,24 @@ func (a *UserAPI) DeleteUserByID(ctx *gin.Context) {
 				ctx.AbortWithError(500, err)
 				return
 			}
-			successOrAbort(ctx, 500, a.DB.DeleteUserByID(id))
+			apps, err := a.DB.GetApplicationsByUser(id)
+			if success := successOrAbort(ctx, 500, err); !success {
+				return
+			}
+			if success := successOrAbort(ctx, 500, a.DB.DeleteUserByID(id)); !success {
+				return
+			}
+			// Remove application images only after the transaction committed,
+			// so a rollback cannot leave applications pointing at deleted files.
+			// Done asynchronously to keep user deletion fast for users with
+			// many images.
+			go func() {
+				for _, app := range apps {
+					if app.Image != "" {
+						os.Remove(a.ImageDir + app.Image)
+					}
+				}
+			}()
 		} else {
 			ctx.AbortWithError(404, errors.New("user does not exist"))
 		}

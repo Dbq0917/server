@@ -3,8 +3,10 @@ package api
 import (
 	"errors"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gotify/server/v3/auth"
@@ -28,6 +30,7 @@ type UserSuite struct {
 	a              *UserAPI
 	ctx            *gin.Context
 	recorder       *httptest.ResponseRecorder
+	imageDir       test.TmpDir
 	notifiedAdd    bool
 	notifiedDelete bool
 	notifier       *UserChangeNotifier
@@ -49,11 +52,13 @@ func (s *UserSuite) BeforeTest(suiteName, testName string) {
 		s.notifiedAdd = true
 		return nil
 	})
-	s.a = &UserAPI{DB: s.db, UserChangeNotifier: s.notifier}
+	s.imageDir = test.NewTmpDir("gotify-user-test")
+	s.a = &UserAPI{DB: s.db, UserChangeNotifier: s.notifier, ImageDir: s.imageDir.Path() + "/"}
 }
 
 func (s *UserSuite) AfterTest(suiteName, testName string) {
 	s.db.Close()
+	s.imageDir.Clean()
 }
 
 func (s *UserSuite) Test_GetUsers() {
@@ -140,7 +145,10 @@ func (s *UserSuite) Test_DeleteUserByID_UnknownUser() {
 func (s *UserSuite) Test_DeleteUserByID() {
 	assert.False(s.T(), s.notifiedDelete)
 
-	s.db.User(2)
+	app := s.db.User(2).NewAppWithToken(10, "app10")
+	app.Image = "existing.png"
+	require.NoError(s.T(), s.db.UpdateApplication(app))
+	fakeImage(s.T(), s.imageDir.Path("existing.png"))
 
 	s.ctx.Params = gin.Params{{Key: "id", Value: "2"}}
 
@@ -148,7 +156,12 @@ func (s *UserSuite) Test_DeleteUserByID() {
 
 	assert.Equal(s.T(), 200, s.recorder.Code)
 	s.db.AssertUserNotExist(2)
+	s.db.AssertAppNotExist(10)
 	assert.True(s.T(), s.notifiedDelete)
+	assert.Eventually(s.T(), func() bool {
+		_, err := os.Stat(s.imageDir.Path("existing.png"))
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func (s *UserSuite) Test_DeleteUserByID_NotifyFail() {

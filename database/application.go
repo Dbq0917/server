@@ -56,8 +56,12 @@ func (d *GormDatabase) CreateApplication(application *model.Application) error {
 
 // DeleteApplicationByID deletes an application by its id.
 func (d *GormDatabase) DeleteApplicationByID(id uint) error {
-	d.DeleteMessagesByApplication(id)
-	return d.DB.Where("id = ?", id).Delete(&model.Application{}).Error
+	return d.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("application_id = ?", id).Delete(&model.Message{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&model.Application{}).Error
+	})
 }
 
 // GetApplicationsByUser returns all applications from a user.
