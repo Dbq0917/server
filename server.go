@@ -1678,9 +1678,34 @@ func (s *Server) loadClients(v []storage.Client) {
 
 // loadInflight restores inflight messages from the datastore.
 func (s *Server) loadInflight(v []storage.Message) {
-	for _, msg := range v {
+	messages := append([]storage.Message(nil), v...)
+	sort.SliceStable(messages, func(a, b int) bool {
+		if messages[a].Client != messages[b].Client {
+			return messages[a].Client < messages[b].Client
+		}
+
+		if messages[a].Order != messages[b].Order {
+			if messages[a].Order == 0 {
+				return true
+			}
+			if messages[b].Order == 0 {
+				return false
+			}
+			return messages[a].Order < messages[b].Order
+		}
+
+		if messages[a].Created != messages[b].Created {
+			return messages[a].Created < messages[b].Created
+		}
+
+		return messages[a].PacketID < messages[b].PacketID
+	})
+
+	orders := map[string]uint64{}
+	for _, msg := range messages {
 		if client, ok := s.Clients.Get(msg.Client); ok {
-			client.State.Inflight.Set(msg.ToPacket())
+			orders[msg.Client]++
+			client.State.Inflight.SetWithOrder(msg.ToPacket(), orders[msg.Client])
 		}
 	}
 }

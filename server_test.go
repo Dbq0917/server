@@ -3445,6 +3445,50 @@ func TestServerLoadInflightMessages(t *testing.T) {
 	require.True(t, ok)
 }
 
+func TestServerLoadInflightMessagesInOrder(t *testing.T) {
+	s := newServer()
+	s.loadClients([]storage.Client{{ID: "mochi"}})
+
+	v := []storage.Message{
+		{Client: "mochi", PacketID: 1, Payload: []byte("a"), Created: 100, Order: 30},
+		{Client: "mochi", PacketID: 2, Payload: []byte("b"), Created: 100, Order: 10},
+		{Client: "mochi", PacketID: 3, Payload: []byte("c"), Created: 100, Order: 20},
+	}
+	s.loadInflight(v)
+
+	cl, ok := s.Clients.Get("mochi")
+	require.True(t, ok)
+
+	inflight := cl.State.Inflight.GetAll(false)
+	require.Len(t, inflight, 3)
+	require.Equal(t, []byte("b"), inflight[0].Payload)
+	require.Equal(t, []byte("c"), inflight[1].Payload)
+	require.Equal(t, []byte("a"), inflight[2].Payload)
+
+	cl.State.Inflight.Set(packets.Packet{PacketID: 4, Payload: []byte("d"), Created: 100})
+	inflight = cl.State.Inflight.GetAll(false)
+	require.Equal(t, []byte("d"), inflight[3].Payload)
+}
+
+func TestServerLoadInflightMessagesLegacyOrder(t *testing.T) {
+	s := newServer()
+	s.loadClients([]storage.Client{{ID: "mochi"}})
+
+	v := []storage.Message{
+		{Client: "mochi", PacketID: 1, Payload: []byte("wrapped"), Created: 65536},
+		{Client: "mochi", PacketID: 2, Payload: []byte("earlier"), Created: 1},
+	}
+	s.loadInflight(v)
+
+	cl, ok := s.Clients.Get("mochi")
+	require.True(t, ok)
+
+	inflight := cl.State.Inflight.GetAll(false)
+	require.Len(t, inflight, 2)
+	require.Equal(t, []byte("earlier"), inflight[0].Payload)
+	require.Equal(t, []byte("wrapped"), inflight[1].Payload)
+}
+
 func TestServerLoadRetainedMessages(t *testing.T) {
 	s := newServer()
 

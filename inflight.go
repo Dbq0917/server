@@ -16,6 +16,8 @@ import (
 type Inflight struct {
 	sync.RWMutex
 	internal            map[uint16]packets.Packet // internal contains the inflight packets
+	order               map[uint16]uint64         // order contains the outbound delivery order for each packet
+	nextOrder           uint64                    // nextOrder is the last assigned delivery order
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
 	maximumReceiveQuota int32                     // maximum allowed receive quota
@@ -26,16 +28,45 @@ type Inflight struct {
 func NewInflights() *Inflight {
 	return &Inflight{
 		internal: map[uint16]packets.Packet{},
+		order:    map[uint16]uint64{},
 	}
 }
 
 // Set adds or updates an inflight packet by packet id.
 func (i *Inflight) Set(m packets.Packet) bool {
+	return i.set(m, 0)
+}
+
+// SetWithOrder adds or updates an inflight packet using a restored delivery order.
+func (i *Inflight) SetWithOrder(m packets.Packet, order uint64) bool {
+	return i.set(m, order)
+}
+
+func (i *Inflight) set(m packets.Packet, order uint64) bool {
 	i.Lock()
 	defer i.Unlock()
 
 	_, ok := i.internal[m.PacketID]
+	if i.order == nil {
+		i.order = map[uint16]uint64{}
+	}
+
+	if order == 0 {
+		if ok {
+			order = i.order[m.PacketID]
+		}
+		if order == 0 {
+			i.nextOrder++
+			order = i.nextOrder
+		}
+	}
+
 	i.internal[m.PacketID] = m
+	i.order[m.PacketID] = order
+	if order > i.nextOrder {
+		i.nextOrder = order
+	}
+
 	return !ok
 }
 
@@ -49,6 +80,18 @@ func (i *Inflight) Get(id uint16) (packets.Packet, bool) {
 	}
 
 	return packets.Packet{}, false
+}
+
+// GetOrder returns the outbound delivery order for an inflight packet.
+func (i *Inflight) GetOrder(id uint16) uint64 {
+	if i == nil {
+		return 0
+	}
+
+	i.RLock()
+	defer i.RUnlock()
+
+	return i.order[id]
 }
 
 // Len returns the size of the inflight messages map.
@@ -66,7 +109,9 @@ func (i *Inflight) Clone() *Inflight {
 	defer i.RUnlock()
 	for k, v := range i.internal {
 		c.internal[k] = v
+		c.order[k] = i.order[k]
 	}
+	c.nextOrder = i.nextOrder
 	return c
 }
 
@@ -76,14 +121,22 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 	defer i.RUnlock()
 
 	m := []packets.Packet{}
-	for _, v := range i.internal {
+	for k, v := range i.internal {
 		if !immediate || (immediate && v.Expiry < 0) {
 			m = append(m, v)
+			m[len(m)-1].PacketID = k
 		}
 	}
 
-	sort.Slice(m, func(i, j int) bool {
-		return uint16(m[i].Created) < uint16(m[j].Created)
+	sort.SliceStable(m, func(a, b int) bool {
+		ao, bo := i.order[m[a].PacketID], i.order[m[b].PacketID]
+		if ao != bo {
+			return ao < bo
+		}
+		if m[a].Created != m[b].Created {
+			return m[a].Created < m[b].Created
+		}
+		return m[a].PacketID < m[b].PacketID
 	})
 
 	return m
@@ -111,6 +164,7 @@ func (i *Inflight) Delete(id uint16) bool {
 
 	_, ok := i.internal[id]
 	delete(i.internal, id)
+	delete(i.order, id)
 
 	return ok
 }

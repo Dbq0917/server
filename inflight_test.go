@@ -55,6 +55,35 @@ func TestInflightGetAllAndImmediate(t *testing.T) {
 	}, cl.State.Inflight.GetAll(true))
 }
 
+func TestInflightGetAllUsesDeliveryOrder(t *testing.T) {
+	i := NewInflights()
+	i.Set(packets.Packet{PacketID: 3, Created: 65536})
+	i.Set(packets.Packet{PacketID: 1, Created: 65536})
+	i.Set(packets.Packet{PacketID: 2, Created: 1})
+
+	require.Equal(t, []packets.Packet{
+		{PacketID: 3, Created: 65536},
+		{PacketID: 1, Created: 65536},
+		{PacketID: 2, Created: 1},
+	}, i.GetAll(false))
+}
+
+func TestInflightSetWithOrder(t *testing.T) {
+	i := NewInflights()
+	i.SetWithOrder(packets.Packet{PacketID: 2, Created: 10}, 2)
+	i.SetWithOrder(packets.Packet{PacketID: 1, Created: 10}, 1)
+
+	require.Equal(t, []packets.Packet{
+		{PacketID: 1, Created: 10},
+		{PacketID: 2, Created: 10},
+	}, i.GetAll(false))
+	require.Equal(t, uint64(1), i.GetOrder(1))
+	require.Equal(t, uint64(2), i.GetOrder(2))
+
+	i.Set(packets.Packet{PacketID: 3, Created: 10})
+	require.Equal(t, uint64(3), i.GetOrder(3))
+}
+
 func TestInflightLen(t *testing.T) {
 	cl, _, _ := newTestClient()
 	cl.State.Inflight.Set(packets.Packet{PacketID: 2})
@@ -64,11 +93,16 @@ func TestInflightLen(t *testing.T) {
 func TestInflightClone(t *testing.T) {
 	cl, _, _ := newTestClient()
 	cl.State.Inflight.Set(packets.Packet{PacketID: 2})
-	require.Equal(t, 1, cl.State.Inflight.Len())
+	cl.State.Inflight.Set(packets.Packet{PacketID: 1})
+	require.Equal(t, 2, cl.State.Inflight.Len())
 
 	cloned := cl.State.Inflight.Clone()
 	require.NotNil(t, cloned)
 	require.NotSame(t, cloned, cl.State.Inflight)
+	require.Equal(t, []packets.Packet{
+		{PacketID: 2},
+		{PacketID: 1},
+	}, cloned.GetAll(false))
 }
 
 func TestInflightDelete(t *testing.T) {
@@ -80,6 +114,7 @@ func TestInflightDelete(t *testing.T) {
 	r := cl.State.Inflight.Delete(3)
 	require.True(t, r)
 	require.Equal(t, uint16(0), cl.State.Inflight.internal[3].PacketID)
+	require.Equal(t, uint64(0), cl.State.Inflight.GetOrder(3))
 
 	_, ok := cl.State.Inflight.Get(3)
 	require.False(t, ok)

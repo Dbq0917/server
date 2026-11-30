@@ -427,6 +427,27 @@ func TestClientResendInflightMessagesWriteFailure(t *testing.T) {
 	require.Equal(t, 1, cl.State.Inflight.Len())
 }
 
+func TestClientResendInflightMessagesOnlyOnce(t *testing.T) {
+	pk1 := packets.TPacketData[packets.Publish].Get(packets.TPublishQos1Dup)
+	cl, r, w := newTestClient()
+	cl.State.Inflight.Set(*pk1.Packet)
+
+	resend := make(chan error, 1)
+	go func() {
+		resend <- cl.ResendInflightMessages(true)
+	}()
+
+	buf := make([]byte, len(pk1.RawBytes))
+	_, err := io.ReadFull(r, buf)
+	require.NoError(t, err)
+	require.Equal(t, pk1.RawBytes, buf)
+	require.NoError(t, <-resend)
+
+	require.NoError(t, w.Close())
+	require.NoError(t, cl.ResendInflightMessages(true))
+	require.Equal(t, 1, cl.State.Inflight.Len())
+}
+
 func TestClientResendInflightMessagesNoMessages(t *testing.T) {
 	cl, _, _ := newTestClient()
 	err := cl.ResendInflightMessages(true)

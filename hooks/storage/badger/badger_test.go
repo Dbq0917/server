@@ -472,6 +472,27 @@ func TestOnQosPublishThenQOSComplete(t *testing.T) {
 	require.ErrorIs(t, err, badgerdb.ErrKeyNotFound)
 }
 
+func TestOnQosPublishStoresOrder(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	err := h.Init(nil)
+	require.NoError(t, err)
+	defer teardown(t, h.config.Path, h)
+
+	cl := &mqtt.Client{ID: "ordered"}
+	cl.State.Inflight = mqtt.NewInflights()
+	pk := packets.Packet{PacketID: 7, TopicName: "a/b/c", Payload: []byte("hello")}
+	cl.State.Inflight.Set(pk)
+
+	h.OnQosPublish(cl, pk, time.Now().Unix(), 0)
+
+	r := new(storage.Message)
+	err = h.getKv(inflightKey(cl, pk), r)
+	require.NoError(t, err)
+	require.Equal(t, uint16(7), r.PacketID)
+	require.Equal(t, uint64(1), r.Order)
+}
+
 func TestOnQosPublishNoDB(t *testing.T) {
 	h := new(Hook)
 	h.SetOpts(logger, nil)

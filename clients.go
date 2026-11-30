@@ -150,6 +150,7 @@ type ClientState struct {
 	disconnected    int64                // the time the client disconnected in unix time, for calculating expiry
 	outbound        chan *packets.Packet // queue for pending outbound packets
 	endOnce         sync.Once            // only end once
+	resendOnce      sync.Once            // only resend inflight messages once per connection
 	isTakenOver     atomic.Bool          // used to identify orphaned clients
 	packetID        uint32               // the current highest packetID
 	open            context.Context      // indicate that the client is open for packet exchange
@@ -302,6 +303,15 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 
 // ResendInflightMessages attempts to resend any pending inflight messages to connected clients.
 func (cl *Client) ResendInflightMessages(force bool) error {
+	var err error
+	cl.State.resendOnce.Do(func() {
+		err = cl.resendInflightMessages()
+	})
+
+	return err
+}
+
+func (cl *Client) resendInflightMessages() error {
 	if cl.State.Inflight.Len() == 0 {
 		return nil
 	}
