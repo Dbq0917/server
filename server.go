@@ -1695,10 +1695,10 @@ func (s *Server) loadRetained(v []storage.Message) {
 // clearExpiredClients deletes all clients which have been disconnected for longer
 // than their given expiry intervals.
 func (s *Server) clearExpiredClients(dt int64) {
-	for id, client := range s.Clients.GetAll() {
+	s.Clients.Range(func(id string, client *Client) bool {
 		disconnected := client.StopTime()
 		if disconnected == 0 {
-			continue
+			return true
 		}
 
 		expire := s.Options.Capabilities.MaximumSessionExpiryInterval
@@ -1710,7 +1710,9 @@ func (s *Server) clearExpiredClients(dt int64) {
 			s.hooks.OnClientExpired(client)
 			s.Clients.Delete(id) // [MQTT-4.1.0-2]
 		}
-	}
+
+		return true
+	})
 }
 
 // clearExpiredRetainedMessage deletes retained messages from topics if they have expired.
@@ -1732,13 +1734,15 @@ func (s *Server) clearExpiredRetainedMessages(now int64) {
 
 // clearExpiredInflights deletes any inflight messages which have expired.
 func (s *Server) clearExpiredInflights(now int64) {
-	for _, client := range s.Clients.GetAll() {
+	s.Clients.Range(func(_ string, client *Client) bool {
 		if deleted := client.ClearExpiredInflights(now, s.Options.Capabilities.MaximumMessageExpiryInterval); len(deleted) > 0 {
 			for _, id := range deleted {
 				s.hooks.OnQosDropped(client, packets.Packet{PacketID: id})
 			}
 		}
-	}
+
+		return true
+	})
 }
 
 // sendDelayedLWT sends any LWT messages which have reached their issue time.

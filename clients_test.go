@@ -12,7 +12,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,25 +66,34 @@ func TestNewInflights(t *testing.T) {
 
 func TestNewClients(t *testing.T) {
 	cl := NewClients()
-	require.NotNil(t, cl.internal)
+	require.Equal(t, clientShardCount, len(cl.shards))
+	for i := range cl.shards {
+		require.NotNil(t, cl.shards[i].internal)
+	}
 }
 
 func TestClientsAdd(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1"})
-	require.Contains(t, cl.internal, "t1")
+
+	client, ok := cl.Get("t1")
+	require.True(t, ok)
+	require.Equal(t, "t1", client.ID)
+	require.Contains(t, cl.shards[cl.shardIndex("t1")].internal, "t1")
 }
 
 func TestClientsGet(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1"})
 	cl.Add(&Client{ID: "t2"})
-	require.Contains(t, cl.internal, "t1")
-	require.Contains(t, cl.internal, "t2")
 
 	client, ok := cl.Get("t1")
 	require.Equal(t, true, ok)
 	require.Equal(t, "t1", client.ID)
+
+	client, ok = cl.Get("t2")
+	require.Equal(t, true, ok)
+	require.Equal(t, "t2", client.ID)
 }
 
 func TestClientsGetAll(t *testing.T) {
@@ -90,45 +101,181 @@ func TestClientsGetAll(t *testing.T) {
 	cl.Add(&Client{ID: "t1"})
 	cl.Add(&Client{ID: "t2"})
 	cl.Add(&Client{ID: "t3"})
-	require.Contains(t, cl.internal, "t1")
-	require.Contains(t, cl.internal, "t2")
-	require.Contains(t, cl.internal, "t3")
 
 	clients := cl.GetAll()
 	require.Len(t, clients, 3)
+	require.Contains(t, clients, "t1")
+	require.Contains(t, clients, "t2")
+	require.Contains(t, clients, "t3")
 }
 
 func TestClientsLen(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1"})
 	cl.Add(&Client{ID: "t2"})
-	require.Contains(t, cl.internal, "t1")
-	require.Contains(t, cl.internal, "t2")
 	require.Equal(t, 2, cl.Len())
 }
 
 func TestClientsDelete(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1"})
-	require.Contains(t, cl.internal, "t1")
 
 	cl.Delete("t1")
 	_, ok := cl.Get("t1")
 	require.Equal(t, false, ok)
-	require.Nil(t, cl.internal["t1"])
+	require.Equal(t, 0, cl.Len())
 }
 
 func TestClientsGetByListener(t *testing.T) {
 	cl := NewClients()
 	cl.Add(&Client{ID: "t1", State: ClientState{open: context.Background()}, Net: ClientConnection{Listener: "tcp1"}})
 	cl.Add(&Client{ID: "t2", State: ClientState{open: context.Background()}, Net: ClientConnection{Listener: "ws1"}})
-	require.Contains(t, cl.internal, "t1")
-	require.Contains(t, cl.internal, "t2")
 
 	clients := cl.GetByListener("tcp1")
 	require.NotEmpty(t, clients)
 	require.Equal(t, 1, len(clients))
 	require.Equal(t, "tcp1", clients[0].Net.Listener)
+}
+
+func TestClientsAddReplacesWithoutChangingLen(t *testing.T) {
+	cl := NewClients()
+	cl.Add(&Client{ID: "t1"})
+	cl.Add(&Client{ID: "t1"})
+
+	require.Equal(t, 1, cl.Len())
+}
+
+func TestClientsDeleteMissingDoesNotChangeLen(t *testing.T) {
+	cl := NewClients()
+	cl.Delete("missing")
+	require.Equal(t, 0, cl.Len())
+}
+
+func TestClientsLenDoesNotLockShards(t *testing.T) {
+	cl := NewClients()
+	cl.Add(&Client{ID: "t1"})
+	cl.shards[cl.shardIndex("t1")].Lock()
+	defer cl.shards[cl.shardIndex("t1")].Unlock()
+
+	require.Equal(t, 1, cl.Len())
+}
+
+func TestClientsOperationsOnlyLockTheirShard(t *testing.T) {
+	cl := NewClients()
+	otherID := clientIDForShard(cl, 1)
+	cl.Add(&Client{ID: otherID})
+
+	cl.shards[0].Lock()
+	defer cl.shards[0].Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cl.Add(&Client{ID: otherID})
+		cl.Get(otherID)
+		cl.Delete(otherID)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("operation on another shard was blocked")
+	}
+}
+
+func TestClientsGetAllDoesNotHoldAllShards(t *testing.T) {
+	cl := NewClients()
+	otherID := clientIDForShard(cl, 1)
+	cl.Add(&Client{ID: otherID})
+
+	cl.shards[0].Lock()
+	defer cl.shards[0].Unlock()
+
+	getAllDone := make(chan struct{})
+	go func() {
+		cl.GetAll()
+		close(getAllDone)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		cl.Add(&Client{ID: otherID})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("GetAll held a different shard while copying")
+	}
+
+	select {
+	case <-getAllDone:
+		t.Fatal("GetAll returned while a shard was locked")
+	default:
+	}
+}
+
+func TestClientsConcurrentAccess(t *testing.T) {
+	cl := NewClients()
+	const clients = 1000
+
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := "client-" + strconv.Itoa(i)
+			cl.Add(&Client{ID: id})
+			cl.Get(id)
+			cl.GetByListener("tcp")
+			_ = cl.GetAll()
+		}(i)
+	}
+	wg.Wait()
+	require.Equal(t, clients, cl.Len())
+
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := "client-" + strconv.Itoa(i)
+			cl.Get(id)
+			cl.Delete(id)
+		}(i)
+	}
+	wg.Wait()
+	require.Equal(t, 0, cl.Len())
+}
+
+func TestClientsLargePopulation(t *testing.T) {
+	cl := NewClients()
+	const clients = 50000
+
+	for i := 0; i < clients; i++ {
+		cl.Add(&Client{ID: "device-" + strconv.Itoa(i)})
+	}
+
+	require.Equal(t, clients, cl.Len())
+
+	used := 0
+	for i := range cl.shards {
+		if len(cl.shards[i].internal) > 0 {
+			used++
+		}
+	}
+	require.Equal(t, clientShardCount, used)
+	require.Len(t, cl.GetAll(), clients)
+}
+
+func clientIDForShard(cl *Clients, want int) string {
+	for i := 0; ; i++ {
+		id := "shard-" + strconv.Itoa(i)
+		if cl.shardIndex(id) == want {
+			return id
+		}
+	}
 }
 
 func TestNewClient(t *testing.T) {

@@ -34,69 +34,139 @@ var (
 // ReadFn is the function signature for the function used for reading and processing new packets.
 type ReadFn func(*Client, packets.Packet) error
 
-// Clients contains a map of the clients known by the broker.
-type Clients struct {
-	internal map[string]*Client // clients known by the broker, keyed on client id.
+const clientShardCount = 64 // must be a power of two.
+
+type clientShard struct {
+	internal map[string]*Client
 	sync.RWMutex
+}
+
+// Clients contains the clients known by the broker. Clients are distributed
+// across a fixed number of independently locked shards, keyed by client id.
+type Clients struct {
+	shards [clientShardCount]clientShard
+	count  atomic.Int64
 }
 
 // NewClients returns an instance of Clients.
 func NewClients() *Clients {
-	return &Clients{
-		internal: make(map[string]*Client),
+	cl := new(Clients)
+	for i := range cl.shards {
+		cl.shards[i].internal = make(map[string]*Client)
 	}
+	return cl
+}
+
+// shardIndex returns the shard responsible for a client id.
+func (cl *Clients) shardIndex(id string) int {
+	const (
+		offset32 = uint32(2166136261)
+		prime32  = uint32(16777619)
+	)
+
+	hash := offset32
+	for i := 0; i < len(id); i++ {
+		hash ^= uint32(id[i])
+		hash *= prime32
+	}
+
+	return int(hash & (clientShardCount - 1))
 }
 
 // Add adds a new client to the clients map, keyed on client id.
 func (cl *Clients) Add(val *Client) {
-	cl.Lock()
-	defer cl.Unlock()
-	cl.internal[val.ID] = val
+	shard := &cl.shards[cl.shardIndex(val.ID)]
+	shard.Lock()
+	defer shard.Unlock()
+
+	_, existed := shard.internal[val.ID]
+	shard.internal[val.ID] = val
+	if !existed {
+		cl.count.Add(1)
+	}
 }
 
-// GetAll returns all the clients.
+// GetAll returns a copy of all clients. Each shard is copied independently,
+// so writes to other shards are not blocked while it runs.
 func (cl *Clients) GetAll() map[string]*Client {
-	cl.RLock()
-	defer cl.RUnlock()
-	m := map[string]*Client{}
-	for k, v := range cl.internal {
-		m[k] = v
+	clients := make(map[string]*Client, cl.Len())
+	for i := range cl.shards {
+		shard := &cl.shards[i]
+		shard.RLock()
+		for id, client := range shard.internal {
+			clients[id] = client
+		}
+		shard.RUnlock()
 	}
-	return m
+	return clients
+}
+
+// Range calls fn for each client until fn returns false. Each shard is copied
+// and unlocked before its clients are visited, keeping callback work and lock
+// hold times bounded to one shard.
+func (cl *Clients) Range(fn func(id string, client *Client) bool) {
+	type entry struct {
+		id     string
+		client *Client
+	}
+
+	for i := range cl.shards {
+		shard := &cl.shards[i]
+		shard.RLock()
+		entries := make([]entry, 0, len(shard.internal))
+		for id, client := range shard.internal {
+			entries = append(entries, entry{id: id, client: client})
+		}
+		shard.RUnlock()
+
+		for _, item := range entries {
+			if !fn(item.id, item.client) {
+				return
+			}
+		}
+	}
 }
 
 // Get returns the value of a client if it exists.
 func (cl *Clients) Get(id string) (*Client, bool) {
-	cl.RLock()
-	defer cl.RUnlock()
-	val, ok := cl.internal[id]
+	shard := &cl.shards[cl.shardIndex(id)]
+	shard.RLock()
+	defer shard.RUnlock()
+	val, ok := shard.internal[id]
 	return val, ok
 }
 
-// Len returns the length of the clients map.
+// Len returns the total number of clients across all shards.
 func (cl *Clients) Len() int {
-	cl.RLock()
-	defer cl.RUnlock()
-	val := len(cl.internal)
-	return val
+	return int(cl.count.Load())
 }
 
-// Delete removes a client from the internal map.
+// Delete removes a client from its shard.
 func (cl *Clients) Delete(id string) {
-	cl.Lock()
-	defer cl.Unlock()
-	delete(cl.internal, id)
+	shard := &cl.shards[cl.shardIndex(id)]
+	shard.Lock()
+	defer shard.Unlock()
+
+	if _, ok := shard.internal[id]; !ok {
+		return
+	}
+
+	delete(shard.internal, id)
+	cl.count.Add(-1)
 }
 
 // GetByListener returns clients matching a listener id.
 func (cl *Clients) GetByListener(id string) []*Client {
-	cl.RLock()
-	defer cl.RUnlock()
 	clients := make([]*Client, 0, cl.Len())
-	for _, client := range cl.internal {
-		if client.Net.Listener == id && !client.Closed() {
-			clients = append(clients, client)
+	for i := range cl.shards {
+		shard := &cl.shards[i]
+		shard.RLock()
+		for _, client := range shard.internal {
+			if client.Net.Listener == id && !client.Closed() {
+				clients = append(clients, client)
+			}
 		}
+		shard.RUnlock()
 	}
 	return clients
 }
