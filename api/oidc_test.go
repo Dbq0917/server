@@ -2,18 +2,23 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/gotify/server/v3/auth"
-	"github.com/gotify/server/v3/decaymap"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/test/testdb"
@@ -58,7 +63,7 @@ func (s *OIDCSuite) BeforeTest(suiteName, testName string) {
 		UserChangeNotifier: notifier,
 		UsernameClaim:      "preferred_username",
 		AutoRegister:       true,
-		pendingSessions:    decaymap.NewDecayMap[string, *pendingOIDCSession](time.Now(), pendingSessionMaxAge),
+		tickets:            newOIDCTicketStore(time.Now, pendingSessionMaxAge),
 	}
 }
 
@@ -718,4 +723,625 @@ func (s *OIDCSuite) Test_ExternalTokenHandler_UnknownState() {
 
 	assert.Equal(s.T(), 400, s.recorder.Code)
 	assert.EqualError(s.T(), s.ctx.Errors.Last(), "unknown or expired state")
+}
+
+// --- OIDC state ticket expiry / ordering hardening group ---
+//
+// These cases cover the ten-minute state window: an overdue callback must be
+// rejected before any account registration, username binding or client/session
+// write; the ticket is destroyed atomically with an audit trail; claims have a
+// single winner; upstream failures do not consume the ticket; fingerprints are
+// bound; and a successful receipt is issued exactly once.
+
+func oidcAuditContains(events []oidcAuditEvent, action oidcAuditAction) bool {
+	for _, event := range events {
+		if event.Action == action {
+			return true
+		}
+	}
+	return false
+}
+
+func countOIDCAuditActions(events []oidcAuditEvent, action oidcAuditAction) int {
+	count := 0
+	for _, event := range events {
+		if event.Action == action {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *OIDCSuite) countOIDCUsers() int64 {
+	var count int64
+	s.Require().NoError(s.db.DB.Model(&model.User{}).Count(&count).Error)
+	return count
+}
+
+func (s *OIDCSuite) countOIDCClients() int64 {
+	var count int64
+	s.Require().NoError(s.db.DB.Model(&model.Client{}).Count(&count).Error)
+	return count
+}
+
+// backdateTicket moves a ticket's creation/expiry into the past so the store
+// treats it as older than pendingSessionMaxAge.
+func (s *OIDCSuite) backdateTicket(state string, age time.Duration) {
+	s.a.tickets.mu.Lock()
+	defer s.a.tickets.mu.Unlock()
+	ticket := s.a.tickets.tickets[state]
+	s.Require().NotNil(ticket)
+	ticket.CreatedAt = time.Now().Add(-age)
+	ticket.ExpiresAt = time.Now().Add(-time.Minute)
+}
+
+func newOIDCFailingTokenServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 server.URL,
+			"authorization_endpoint": server.URL + "/authorize",
+			"token_endpoint":         server.URL + "/token",
+			"userinfo_endpoint":      server.URL + "/userinfo",
+			"jwks_uri":               server.URL + "/keys",
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":"server_error","error_description":"upstream reissue failed"}`)
+	})
+	return server
+}
+
+func (s *OIDCSuite) Test_ExpiredState_ExternalToken_RejectsBeforeAnyWrite() {
+	// The same-named local account exists and must remain unbound.
+	existing := s.db.NewUserWithName(1, "alice")
+
+	request := httptest.NewRequest(http.MethodPost, "/auth/oidc/external/token", strings.NewReader(
+		`{"code":"stale-code","state":"expired-external","code_verifier":"verifier"}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("User-Agent", "gotify-android/1.0")
+	s.ctx.Request = request
+
+	s.a.tickets.Issue("expired-external", oidcTicketExternal, oidcTicketPayload{
+		RedirectURI: "gotify://oidc/callback",
+		ClientName:  "Android Phone",
+	}, fingerprintFromHTTPRequest(request))
+	s.backdateTicket("expired-external", 11*time.Minute)
+
+	s.a.ExternalTokenHandler(s.ctx)
+
+	assert.Equal(s.T(), http.StatusBadRequest, s.recorder.Code)
+	assert.EqualError(s.T(), s.ctx.Errors.Last(), "unknown or expired state")
+
+	// No shell account and no client/session row may have been created.
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(0), s.countOIDCClients())
+
+	lateIdentity, err := s.db.GetUserByOIDC(testIssuer + "#stale-sub")
+	assert.NoError(s.T(), err)
+	assert.Nil(s.T(), lateIdentity)
+
+	alice, err := s.db.GetUserByName("alice")
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(alice)
+	assert.Nil(s.T(), alice.OIDCID)
+	assert.Equal(s.T(), existing.ID, alice.ID)
+
+	// The overdue entry is destroyed immediately and leaves an audit trace.
+	_, ok := s.a.tickets.Ticket("expired-external")
+	assert.False(s.T(), ok)
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditTicketExpired))
+}
+
+func (s *OIDCSuite) Test_ExpiredState_BrowserCallback_RejectsBeforeAnyWrite() {
+	const state = "expired-browser-callback"
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?code=stale&state="+state, nil)
+	request.Header.Set("User-Agent", "Mozilla/5.0")
+
+	s.a.tickets.Issue(state, oidcTicketLogin, oidcTicketPayload{ClientName: "Browser"}, fingerprintFromHTTPRequest(request))
+	s.backdateTicket(state, 12*time.Minute)
+
+	idToken := newIDToken(testIssuer, map[string]any{"preferred_username": "lateuser"})
+	info := &oidc.UserInfo{Subject: "late-sub", Claims: map[string]any{"preferred_username": "lateuser"}}
+	tokens := &oidc.Tokens[*oidc.IDTokenClaims]{IDTokenClaims: idToken}
+
+	s.a.handleOIDCCallback(recorder, request, tokens, state, info)
+
+	assert.Equal(s.T(), http.StatusBadRequest, recorder.Code)
+	assert.Contains(s.T(), recorder.Body.String(), "unknown or expired state")
+	s.db.AssertUsernameNotExist("lateuser")
+	assert.Equal(s.T(), int64(0), s.countOIDCClients())
+	_, ok := s.a.tickets.Ticket(state)
+	assert.False(s.T(), ok)
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditTicketExpired))
+}
+
+func (s *OIDCSuite) Test_LoginTicket_SuccessReceiptIssuedOnceAndReplayBlocked() {
+	const state = "login-success-once"
+	newCallbackExchange := func() (*httptest.ResponseRecorder, *http.Request) {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?code=fresh&state="+state, nil)
+		request.Header.Set("User-Agent", "gotify-browser")
+		return recorder, request
+	}
+
+	_, issueRequest := newCallbackExchange()
+	s.a.tickets.Issue(state, oidcTicketLogin, oidcTicketPayload{ClientName: "Replay Phone"}, fingerprintFromHTTPRequest(issueRequest))
+
+	idToken := newIDToken(testIssuer, map[string]any{"preferred_username": "alice"})
+	info := &oidc.UserInfo{Subject: "sub-alice", Claims: map[string]any{"preferred_username": "alice"}}
+	tokens := &oidc.Tokens[*oidc.IDTokenClaims]{IDTokenClaims: idToken}
+
+	recorder, request := newCallbackExchange()
+	s.a.handleOIDCCallback(recorder, request, tokens, state, info)
+
+	assert.Equal(s.T(), http.StatusTemporaryRedirect, recorder.Code)
+	assert.Equal(s.T(), "../../", recorder.Header().Get("Location"))
+	cookies := recorder.Result().Cookies()
+	s.Require().Len(cookies, 1)
+	assert.Equal(s.T(), auth.CookieName, cookies[0].Name)
+	assert.NotEmpty(s.T(), cookies[0].Value)
+
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(1), s.countOIDCClients())
+	user, err := s.db.GetUserByOIDC(testIssuer + "#sub-alice")
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(user)
+	assert.Equal(s.T(), "alice", user.Name)
+
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketCompleted, ticket.Status)
+	assert.Equal(s.T(), user.ID, ticket.UserID)
+	assert.Equal(s.T(), uint(1), ticket.ClientID)
+	assert.Greater(s.T(), ticket.ReceiptSeq, uint64(0))
+	assert.Equal(s.T(), 1, countOIDCAuditActions(s.a.tickets.Audit(), auditTicketCompleted))
+
+	// A duplicate/out-of-order arrival with the same ticket is a replay and
+	// must not create a second identity or session.
+	replayRecorder, replayRequest := newCallbackExchange()
+	s.a.handleOIDCCallback(replayRecorder, replayRequest, tokens, state, info)
+
+	assert.Equal(s.T(), http.StatusBadRequest, replayRecorder.Code)
+	assert.Contains(s.T(), replayRecorder.Body.String(), "state has already been used")
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(1), s.countOIDCClients())
+	assert.Equal(s.T(), 1, countOIDCAuditActions(s.a.tickets.Audit(), auditTicketCompleted))
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditTicketReplayed))
+}
+
+func (s *OIDCSuite) Test_ExternalToken_UpstreamFailureReleasesTicket() {
+	issuer := newOIDCFailingTokenServer(s.T())
+	provider, err := rp.NewRelyingPartyOIDC(
+		context.Background(), issuer.URL, "client", "secret", "https://gotify.example/callback", []string{"openid"},
+	)
+	assert.NoError(s.T(), err)
+	s.a.Provider = provider
+
+	const state = "upstream-failure-ticket"
+	newTokenRequest := func() *http.Request {
+		request := httptest.NewRequest(http.MethodPost, "/auth/oidc/external/token", strings.NewReader(
+			`{"code":"code-that-upstream-rejects","state":"`+state+`","code_verifier":"verifier"}`,
+		))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("User-Agent", "gotify-android/1.0")
+		return request
+	}
+
+	s.a.tickets.Issue(state, oidcTicketExternal, oidcTicketPayload{
+		RedirectURI: "https://gotify.example/callback",
+		ClientName:  "Phone",
+	}, fingerprintFromHTTPRequest(newTokenRequest()))
+
+	invoke := func() (*httptest.ResponseRecorder, *gin.Context) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = newTokenRequest()
+		s.a.ExternalTokenHandler(ctx)
+		return recorder, ctx
+	}
+
+	recorder, ctx := invoke()
+	assert.Equal(s.T(), http.StatusUnauthorized, recorder.Code)
+	assert.Contains(s.T(), ctx.Errors.Last().Error(), "token exchange failed")
+
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketOpen, ticket.Status)
+	assert.Empty(s.T(), ticket.ClaimID)
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditTicketReleased))
+	assert.Equal(s.T(), int64(0), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(0), s.countOIDCClients())
+
+	// The state survived the upstream failure and can be claimed again.
+	secondRecorder, secondCtx := invoke()
+	assert.Equal(s.T(), http.StatusUnauthorized, secondRecorder.Code)
+	assert.Contains(s.T(), secondCtx.Errors.Last().Error(), "token exchange failed")
+	ticket, ok = s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketOpen, ticket.Status)
+}
+
+func (s *OIDCSuite) Test_ExternalToken_FingerprintMismatchRejected() {
+	const state = "fingerprint-mismatch"
+	request := httptest.NewRequest(http.MethodPost, "/auth/oidc/external/token", strings.NewReader(
+		`{"code":"abc","state":"`+state+`","code_verifier":"v"}`,
+	))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("User-Agent", "legitimate-app")
+	s.ctx.Request = request
+
+	s.a.tickets.Issue(state, oidcTicketExternal, oidcTicketPayload{ClientName: "Phone"}, "bound-to-another-client-fingerprint")
+
+	s.a.ExternalTokenHandler(s.ctx)
+
+	assert.Equal(s.T(), http.StatusForbidden, s.recorder.Code)
+	assert.EqualError(s.T(), s.ctx.Errors.Last(), "client fingerprint mismatch")
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketOpen, ticket.Status)
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditFingerprintMismatch))
+	assert.Equal(s.T(), int64(0), s.countOIDCUsers())
+}
+
+func Test_OIDCTicketStore_AtomicClaimSingleWinner(t *testing.T) {
+	store := newOIDCTicketStore(time.Now, pendingSessionMaxAge)
+	store.Issue("race-state", oidcTicketLogin, oidcTicketPayload{ClientName: "race"}, "same-fingerprint")
+
+	const goroutines = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, goroutines)
+	winners := make([]*oidcTicket, goroutines)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			winners[index], errs[index] = store.Claim("race-state", "same-fingerprint")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	winnerCount, busyCount := 0, 0
+	var winner *oidcTicket
+	for i, claimErr := range errs {
+		switch {
+		case claimErr == nil:
+			winnerCount++
+			winner = winners[i]
+		case errors.Is(claimErr, ErrOIDCTicketBusy):
+			busyCount++
+		default:
+			t.Fatalf("unexpected claim error: %v", claimErr)
+		}
+	}
+	assert.Equal(t, 1, winnerCount)
+	assert.Equal(t, goroutines-1, busyCount)
+	assert.NotNil(t, winner)
+	assert.Equal(t, 1, countOIDCAuditActions(store.Audit(), auditTicketClaimed))
+
+	receipt, err := store.Complete("race-state", winner.ClaimID, oidcReceipt{UserID: 7, ClientID: 9})
+	assert.NoError(t, err)
+	assert.Equal(t, oidcTicketCompleted, receipt.Status)
+
+	_, err = store.Claim("race-state", "same-fingerprint")
+	assert.ErrorIs(t, err, ErrOIDCTicketUsed)
+	assert.Equal(t, 1, countOIDCAuditActions(store.Audit(), auditTicketCompleted))
+}
+
+func Test_OIDCTicketStore_TTLExpiryAndRelease(t *testing.T) {
+	clock := time.Now()
+	store := newOIDCTicketStore(func() time.Time { return clock }, 50*time.Millisecond)
+	store.Issue("ttl-state", oidcTicketExternal, oidcTicketPayload{}, "fp")
+
+	clock = clock.Add(60 * time.Millisecond)
+	assert.Equal(t, 1, store.SweepExpired())
+	_, ok := store.Ticket("ttl-state")
+	assert.False(t, ok)
+	assert.True(t, oidcAuditContains(store.Audit(), auditTicketExpired))
+
+	releasing := newOIDCTicketStore(time.Now, pendingSessionMaxAge)
+	releasing.Issue("release-state", oidcTicketLogin, oidcTicketPayload{}, "fp")
+	ticket, err := releasing.Claim("release-state", "fp")
+	assert.NoError(t, err)
+	assert.True(t, releasing.Release("release-state", ticket.ClaimID, "upstream exchange failed"))
+	retried, err := releasing.Claim("release-state", "fp")
+	assert.NoError(t, err)
+	assert.NotEqual(t, ticket.ClaimID, retried.ClaimID)
+	_, err = releasing.Complete("release-state", retried.ClaimID, oidcReceipt{})
+	assert.NoError(t, err)
+}
+
+// newOIDCSuccessIDPServer runs a minimal OIDC provider that signs an ID token
+// with a fresh RSA key and serves the matching JWKS, so the full external token
+// exchange (code -> tokens -> id token verification -> userinfo) can run.
+func newOIDCSuccessIDPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NoError(t, err)
+
+	signingKey := jose.JSONWebKey{Key: privateKey, Algorithm: string(jose.RS256), KeyID: "test-kid"}
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.RS256, Key: signingKey},
+		(&jose.SignerOptions{}).WithType("JWT"),
+	)
+	assert.NoError(t, err)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	publicKey := jose.JSONWebKey{Key: &privateKey.PublicKey, Algorithm: string(jose.RS256), KeyID: "test-kid"}
+	jwkSet := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{publicKey}}
+
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 server.URL,
+			"authorization_endpoint": server.URL + "/authorize",
+			"token_endpoint":         server.URL + "/token",
+			"userinfo_endpoint":      server.URL + "/userinfo",
+			"jwks_uri":               server.URL + "/keys",
+		})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwkSet)
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now()
+		claims := map[string]any{
+			"iss":                server.URL,
+			"sub":                "ext-sub-1",
+			"aud":                "client",
+			"iat":                now.Unix(),
+			"exp":                now.Add(time.Hour).Unix(),
+			"preferred_username": "extalice",
+		}
+		payload, encodeErr := json.Marshal(claims)
+		if encodeErr != nil {
+			http.Error(w, encodeErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		signed, signErr := signer.Sign(payload)
+		if signErr != nil {
+			http.Error(w, signErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		idToken, serializeErr := signed.CompactSerialize()
+		if serializeErr != nil {
+			http.Error(w, serializeErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "mock-access-token",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+			"id_token":     idToken,
+		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sub":                "ext-sub-1",
+			"preferred_username": "extalice",
+		})
+	})
+	return server
+}
+
+func (s *OIDCSuite) Test_ExternalToken_FullSuccess_CommitsIdentityAndSessionOnce() {
+	issuer := newOIDCSuccessIDPServer(s.T())
+	provider, err := rp.NewRelyingPartyOIDC(
+		context.Background(), issuer.URL, "client", "secret", "https://gotify.example/callback", []string{"openid"},
+	)
+	assert.NoError(s.T(), err)
+	s.a.Provider = provider
+
+	const state = "external-full-success"
+	newRequest := func() *http.Request {
+		request := httptest.NewRequest(http.MethodPost, "/auth/oidc/external/token", strings.NewReader(
+			`{"code":"real-code","state":"`+state+`","code_verifier":"pkce-verifier"}`,
+		))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("User-Agent", "gotify-android/1.0")
+		return request
+	}
+
+	s.a.tickets.Issue(state, oidcTicketExternal, oidcTicketPayload{
+		RedirectURI: "https://gotify.example/callback",
+		ClientName:  "Android Phone",
+	}, fingerprintFromHTTPRequest(newRequest()))
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = newRequest()
+	s.a.ExternalTokenHandler(ctx)
+
+	assert.Equal(s.T(), http.StatusOK, recorder.Code, recorder.Body.String())
+	var response model.OIDCExternalTokenResponse
+	assert.NoError(s.T(), json.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.NotEmpty(s.T(), response.Token)
+	s.Require().NotNil(response.User)
+	assert.Equal(s.T(), "extalice", response.User.Name)
+
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(1), s.countOIDCClients())
+	user, err := s.db.GetUserByOIDC(issuer.URL + "#ext-sub-1")
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(user)
+	assert.Equal(s.T(), "extalice", user.Name)
+
+	parsedToken, err := auth.ParseEnhancedToken(response.Token)
+	assert.NoError(s.T(), err)
+	dbClient, err := s.db.GetClientByToken(parsedToken.PublicForm())
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(dbClient)
+	assert.Equal(s.T(), user.ID, dbClient.UserID)
+	assert.Equal(s.T(), "Android Phone", dbClient.Name)
+
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketCompleted, ticket.Status)
+	assert.Equal(s.T(), user.ID, ticket.UserID)
+	assert.Equal(s.T(), dbClient.ID, ticket.ClientID)
+	assert.Equal(s.T(), 1, countOIDCAuditActions(s.a.tickets.Audit(), auditTicketCompleted))
+
+	// Replaying the same ticket must not exchange again or mint a second token.
+	replayRecorder := httptest.NewRecorder()
+	replayCtx, _ := gin.CreateTestContext(replayRecorder)
+	replayCtx.Request = newRequest()
+	s.a.ExternalTokenHandler(replayCtx)
+	assert.Equal(s.T(), http.StatusBadRequest, replayRecorder.Code)
+	assert.EqualError(s.T(), replayCtx.Errors.Last(), "state has already been used")
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(1), s.countOIDCClients())
+}
+
+func (s *OIDCSuite) Test_ExpiredState_ElevationCallback_RejectsBeforeCommit() {
+	oidcID := testIssuer + "#sub-elev"
+	s.db.CreateUser(&model.User{ID: 1, Name: "alice", OIDCID: &oidcID})
+	client := &model.Client{ID: 1, UserID: 1, Token: "elev-token", Name: "browser"}
+	assert.NoError(s.T(), s.db.CreateClient(client))
+
+	const state = "expired-elevation"
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+state, nil)
+	request.Header.Set("User-Agent", "browser")
+
+	s.a.tickets.Issue(state, oidcTicketElevate, oidcTicketPayload{
+		Elevate: &pendingElevation{ClientID: 1, DurationSeconds: 60},
+	}, fingerprintFromHTTPRequest(request))
+	s.backdateTicket(state, 11*time.Minute)
+
+	idToken := newIDToken(testIssuer, map[string]any{"preferred_username": "alice"})
+	info := &oidc.UserInfo{Subject: "sub-elev", Claims: map[string]any{"preferred_username": "alice"}}
+	tokens := &oidc.Tokens[*oidc.IDTokenClaims]{IDTokenClaims: idToken}
+
+	s.a.handleOIDCCallback(recorder, request, tokens, state, info)
+
+	assert.Equal(s.T(), http.StatusBadRequest, recorder.Code)
+	assert.Contains(s.T(), recorder.Body.String(), "unknown or expired state")
+
+	stored, err := s.db.GetClientByID(1)
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(stored)
+	assert.Nil(s.T(), stored.ElevatedUntil)
+	_, ok := s.a.tickets.Ticket(state)
+	assert.False(s.T(), ok)
+	assert.True(s.T(), oidcAuditContains(s.a.tickets.Audit(), auditTicketExpired))
+}
+
+func (s *OIDCSuite) Test_ElevationCallback_ValidTicket_CommitsAndCompletes() {
+	oidcID := testIssuer + "#sub-elev-ok"
+	s.db.CreateUser(&model.User{ID: 1, Name: "alice", OIDCID: &oidcID})
+	client := &model.Client{ID: 1, UserID: 1, Token: "elev-token-ok", Name: "browser"}
+	assert.NoError(s.T(), s.db.CreateClient(client))
+
+	const state = "elevation-success"
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?state="+state, nil)
+	request.Header.Set("User-Agent", "browser")
+
+	s.a.tickets.Issue(state, oidcTicketElevate, oidcTicketPayload{
+		Elevate: &pendingElevation{ClientID: 1, DurationSeconds: 60},
+	}, fingerprintFromHTTPRequest(request))
+
+	idToken := newIDToken(testIssuer, map[string]any{"preferred_username": "alice"})
+	info := &oidc.UserInfo{Subject: "sub-elev-ok", Claims: map[string]any{"preferred_username": "alice"}}
+	tokens := &oidc.Tokens[*oidc.IDTokenClaims]{IDTokenClaims: idToken}
+
+	s.a.handleOIDCCallback(recorder, request, tokens, state, info)
+
+	assert.Equal(s.T(), http.StatusOK, recorder.Code)
+	assert.Contains(s.T(), recorder.Body.String(), "Gotify Session Elevation")
+
+	stored, err := s.db.GetClientByID(1)
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(stored)
+	s.Require().NotNil(stored.ElevatedUntil)
+	assert.WithinDuration(s.T(), time.Now().Add(time.Minute), *stored.ElevatedUntil, 5*time.Second)
+
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketCompleted, ticket.Status)
+	assert.Equal(s.T(), uint(1), ticket.UserID)
+	assert.Equal(s.T(), 1, countOIDCAuditActions(s.a.tickets.Audit(), auditTicketCompleted))
+}
+
+func (s *OIDCSuite) Test_CallbackHandler_HTTPEndToEnd_ExpiredStateWritesNothing() {
+	// HTTP-level coverage of the real CallbackHandler wrapper: an expired
+	// state must be rejected by the callback gate even after the upstream
+	// exchange machinery is wired.
+	issuer := newOIDCSuccessIDPServer(s.T())
+	provider, err := rp.NewRelyingPartyOIDC(
+		context.Background(), issuer.URL, "client", "secret", "https://gotify.example/callback", []string{"openid"},
+	)
+	assert.NoError(s.T(), err)
+	s.a.Provider = provider
+
+	const state = "http-expired-callback"
+	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?code=real-code&state="+state, nil)
+	request.Header.Set("User-Agent", "browser-http")
+
+	s.a.tickets.Issue(state, oidcTicketLogin, oidcTicketPayload{ClientName: "Browser Phone"}, fingerprintFromHTTPRequest(request))
+	s.backdateTicket(state, 11*time.Minute)
+
+	recorder := httptest.NewRecorder()
+	engine := gin.New()
+	engine.GET("/auth/oidc/callback", s.a.CallbackHandler())
+	engine.ServeHTTP(recorder, request)
+
+	assert.Equal(s.T(), http.StatusBadRequest, recorder.Code)
+	assert.Contains(s.T(), recorder.Body.String(), "unknown or expired state")
+	assert.Equal(s.T(), int64(0), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(0), s.countOIDCClients())
+}
+
+func (s *OIDCSuite) Test_CallbackHandler_HTTPEndToEnd_SuccessRedirectsWithCookie() {
+	issuer := newOIDCSuccessIDPServer(s.T())
+	provider, err := rp.NewRelyingPartyOIDC(
+		context.Background(), issuer.URL, "client", "secret", "https://gotify.example/callback", []string{"openid"},
+	)
+	assert.NoError(s.T(), err)
+	s.a.Provider = provider
+
+	const state = "http-success-callback"
+	request := httptest.NewRequest(http.MethodGet, "/auth/oidc/callback?code=real-code&state="+state, nil)
+	request.Header.Set("User-Agent", "browser-http")
+
+	s.a.tickets.Issue(state, oidcTicketLogin, oidcTicketPayload{ClientName: "Browser Phone"}, fingerprintFromHTTPRequest(request))
+
+	recorder := httptest.NewRecorder()
+	engine := gin.New()
+	engine.GET("/auth/oidc/callback", s.a.CallbackHandler())
+	engine.ServeHTTP(recorder, request)
+
+	assert.Equal(s.T(), http.StatusTemporaryRedirect, recorder.Code, recorder.Body.String())
+	assert.Equal(s.T(), "../../", recorder.Header().Get("Location"))
+	cookies := recorder.Result().Cookies()
+	s.Require().Len(cookies, 1)
+	assert.Equal(s.T(), auth.CookieName, cookies[0].Name)
+	assert.NotEmpty(s.T(), cookies[0].Value)
+
+	assert.Equal(s.T(), int64(1), s.countOIDCUsers())
+	assert.Equal(s.T(), int64(1), s.countOIDCClients())
+	user, err := s.db.GetUserByOIDC(issuer.URL + "#ext-sub-1")
+	assert.NoError(s.T(), err)
+	s.Require().NotNil(user)
+	assert.Equal(s.T(), "extalice", user.Name)
+	ticket, ok := s.a.tickets.Ticket(state)
+	s.Require().True(ok)
+	assert.Equal(s.T(), oidcTicketCompleted, ticket.Status)
 }

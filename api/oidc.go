@@ -21,7 +21,6 @@ import (
 	"github.com/gotify/server/v3/auth"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/database"
-	"github.com/gotify/server/v3/decaymap"
 	"github.com/gotify/server/v3/model"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -87,18 +86,11 @@ func NewOIDC(conf *config.Configuration, db *database.GormDatabase, userChangeNo
 		LinkByUsername:     conf.OIDC.LinkByUsername,
 		Prompt:             conf.OIDC.Prompt,
 		IDPName:            conf.OIDC.IDPName,
-		pendingSessions:    decaymap.NewDecayMap[string, *pendingOIDCSession](time.Now(), pendingSessionMaxAge),
+		tickets:            newOIDCTicketStore(time.Now, pendingSessionMaxAge),
 	}
 }
 
 const pendingSessionMaxAge = 10 * time.Minute
-
-type pendingOIDCSession struct {
-	RedirectURI string
-	ClientName  string
-	CreatedAt   time.Time
-	Elevate     *pendingElevation
-}
 
 type pendingElevation struct {
 	ClientID        uint `form:"id" binding:"required"`
@@ -120,7 +112,7 @@ type OIDCAPI struct {
 	LinkByUsername     bool
 	Prompt             []string
 	IDPName            string
-	pendingSessions    *decaymap.DecayMap[string, *pendingOIDCSession]
+	tickets            *oidcTicketStore
 }
 
 // swagger:operation GET /auth/oidc/login oidc oidcLogin
@@ -156,7 +148,7 @@ func (a *OIDCAPI) LoginHandler() gin.HandlerFunc {
 			http.Error(w, fmt.Sprintf("failed to generate state: %v", err), http.StatusInternalServerError)
 			return
 		}
-		a.pendingSessions.Set(time.Now(), state, &pendingOIDCSession{ClientName: clientName, CreatedAt: time.Now()})
+		a.tickets.Issue(state, oidcTicketLogin, oidcTicketPayload{ClientName: clientName}, fingerprintFromHTTPRequest(r))
 		rp.AuthURLHandler(func() string { return state }, a.Provider, a.promptURLParams()...)(w, r)
 	})
 }
@@ -252,7 +244,7 @@ func (a *OIDCAPI) startElevation(ctx *gin.Context, elevate *pendingElevation) {
 		ctx.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
-	a.pendingSessions.Set(time.Now(), state, &pendingOIDCSession{CreatedAt: time.Now(), Elevate: elevate})
+	a.tickets.Issue(state, oidcTicketElevate, oidcTicketPayload{Elevate: elevate}, fingerprintFromHTTPRequest(ctx.Request))
 	rp.AuthURLHandler(func() string { return state }, a.Provider, a.promptURLParams()...)(ctx.Writer, ctx.Request)
 }
 
@@ -293,51 +285,78 @@ func (a *OIDCAPI) promptURLParams() []rp.URLParamOpt {
 //	        $ref: "#/definitions/Error"
 func (a *OIDCAPI) CallbackHandler() gin.HandlerFunc {
 	callback := func(w http.ResponseWriter, r *http.Request, tokens *oidc.Tokens[*oidc.IDTokenClaims], state string, provider rp.RelyingParty, info *oidc.UserInfo) {
-		user, status, err := a.resolveUser(tokens.IDTokenClaims, info)
-		if err != nil {
-			http.Error(w, err.Error(), status)
-			return
-		}
-		session, ok := a.popPendingSession(state)
-		if !ok {
-			http.Error(w, "unknown or expired state", http.StatusBadRequest)
-			return
-		}
-
-		if session.Elevate != nil {
-			a.handleElevationCallback(w, session.Elevate, user)
-			return
-		}
-
-		client, err := a.createClient(session.ClientName, user.ID)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to create client: %v", err), http.StatusInternalServerError)
-			return
-		}
-		auth.SetCookie(w, client.Token, auth.CookieMaxAge, a.SecureCookie)
-		// A reverse proxy may have already stripped a url prefix from the URL
-		// without us knowing, we have to make a relative redirect.
-		// We cannot use http.Redirect as this normalizes the Path with r.URL.
-		w.Header().Set("Location", "../../")
-		w.WriteHeader(http.StatusTemporaryRedirect)
+		a.handleOIDCCallback(w, r, tokens, state, info)
 	}
 	return gin.WrapF(rp.CodeExchangeHandler(rp.UserinfoCallback(callback), a.Provider))
 }
 
-func (a *OIDCAPI) handleElevationCallback(w http.ResponseWriter, elevate *pendingElevation, user *model.User) {
+// handleOIDCCallback implements the post-exchange callback path. The state
+// ticket is atomically claimed and validated BEFORE any database write; the
+// identity binding/registration and the session client are only committed
+// after every upstream and claim step has succeeded.
+func (a *OIDCAPI) handleOIDCCallback(w http.ResponseWriter, r *http.Request, tokens *oidc.Tokens[*oidc.IDTokenClaims], state string, info *oidc.UserInfo) {
+	ticket, err := a.tickets.Claim(state, fingerprintFromHTTPRequest(r))
+	if err != nil {
+		status, message := oidcClaimErrorStatus(err)
+		http.Error(w, message, status)
+		return
+	}
+
+	user, status, resolveErr := a.resolveUser(tokens.IDTokenClaims, info)
+	if resolveErr != nil {
+		a.tickets.Release(ticket.State, ticket.ClaimID, "identity resolution failed: "+resolveErr.Error())
+		http.Error(w, resolveErr.Error(), status)
+		return
+	}
+
+	if ticket.Elevate != nil {
+		if err := a.handleElevationCallback(w, ticket.Elevate, user); err != nil {
+			a.tickets.Release(ticket.State, ticket.ClaimID, "elevation commit failed: "+err.Error())
+			return
+		}
+		if _, err := a.tickets.Complete(ticket.State, ticket.ClaimID, oidcReceipt{UserID: user.ID}); err != nil {
+			log.Error().Err(err).Str("state_ref", stateRef(ticket.State)).Msg("OIDC: failed to finalize elevation ticket")
+		}
+		return
+	}
+
+	client, err := a.createClient(ticket.ClientName, user.ID)
+	if err != nil {
+		a.tickets.Release(ticket.State, ticket.ClaimID, "client creation failed: "+err.Error())
+		http.Error(w, fmt.Sprintf("failed to create client: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	if _, err := a.tickets.Complete(ticket.State, ticket.ClaimID, oidcReceipt{UserID: user.ID, ClientID: client.ID}); err != nil {
+		log.Error().Err(err).Str("state_ref", stateRef(ticket.State)).Msg("OIDC: failed to finalize login ticket")
+		http.Error(w, "failed to finalize login", http.StatusInternalServerError)
+		return
+	}
+
+	auth.SetCookie(w, client.Token, auth.CookieMaxAge, a.SecureCookie)
+	// A reverse proxy may have already stripped a url prefix from the URL
+	// without us knowing, we have to make a relative redirect.
+	// We cannot use http.Redirect as this normalizes the Path with r.URL.
+	w.Header().Set("Location", "../../")
+	w.WriteHeader(http.StatusTemporaryRedirect)
+}
+
+// handleElevationCallback applies the elevation and renders the close-tab
+// page. It returns the commit error after writing the HTTP error response.
+func (a *OIDCAPI) handleElevationCallback(w http.ResponseWriter, elevate *pendingElevation, user *model.User) error {
 	client, err := a.DB.GetClientByID(elevate.ClientID)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("database error: %v", err), http.StatusInternalServerError)
-		return
+		return err
 	}
 	if client == nil || client.UserID != user.ID {
 		http.Error(w, "client not found", http.StatusNotFound)
-		return
+		return errors.New("client not found")
 	}
 	elevatedUntil := model.ElevationTime(time.Now(), elevate.DurationSeconds)
 	if err := a.DB.UpdateClientElevatedUntil(client.ID, &elevatedUntil); err != nil {
 		http.Error(w, fmt.Sprintf("failed to elevate session: %v", err), http.StatusInternalServerError)
-		return
+		return err
 	}
 
 	// The UI rechecks the authentication when the tab is closed.
@@ -355,6 +374,7 @@ func (a *OIDCAPI) handleElevationCallback(w http.ResponseWriter, elevate *pendin
   <script>window.close();</script>
 </body>
 </html>`)
+	return nil
 }
 
 // swagger:operation POST /auth/oidc/external/authorize oidc externalAuthorize
@@ -394,9 +414,10 @@ func (a *OIDCAPI) ExternalAuthorizeHandler(ctx *gin.Context) {
 		ctx.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
-	a.pendingSessions.Set(time.Now(), state, &pendingOIDCSession{
-		RedirectURI: req.RedirectURI, ClientName: req.Name, CreatedAt: time.Now(),
-	})
+	a.tickets.Issue(state, oidcTicketExternal, oidcTicketPayload{
+		RedirectURI: req.RedirectURI,
+		ClientName:  req.Name,
+	}, fingerprintFromHTTPRequest(ctx.Request))
 	authOpts := []rp.AuthURLOpt{
 		rp.AuthURLOpt(rp.WithURLParam("redirect_uri", req.RedirectURI)),
 		rp.WithCodeChallenge(req.CodeChallenge),
@@ -443,32 +464,46 @@ func (a *OIDCAPI) ExternalTokenHandler(ctx *gin.Context) {
 		ctx.AbortWithError(http.StatusBadRequest, err)
 		return
 	}
-	session, ok := a.popPendingSession(req.State)
-	if !ok {
-		ctx.AbortWithError(http.StatusBadRequest, errors.New("unknown or expired state"))
+
+	// Validate and atomically claim the ticket before any upstream call or
+	// database write; only one concurrent callback wins the claim.
+	ticket, claimErr := a.tickets.Claim(req.State, fingerprintFromHTTPRequest(ctx.Request))
+	if claimErr != nil {
+		status, _ := oidcClaimErrorStatus(claimErr)
+		ctx.AbortWithError(status, claimErr)
 		return
 	}
+
 	exchangeOpts := []rp.CodeExchangeOpt{
-		rp.CodeExchangeOpt(rp.WithURLParam("redirect_uri", session.RedirectURI)),
+		rp.CodeExchangeOpt(rp.WithURLParam("redirect_uri", ticket.RedirectURI)),
 		rp.WithCodeVerifier(req.CodeVerifier),
 	}
 	tokens, err := rp.CodeExchange[*oidc.IDTokenClaims](ctx.Request.Context(), req.Code, a.Provider, exchangeOpts...)
 	if err != nil {
+		// An upstream exchange failure must not consume the state ticket.
+		a.tickets.Release(ticket.State, ticket.ClaimID, "upstream token exchange failed: "+err.Error())
 		ctx.AbortWithError(http.StatusUnauthorized, fmt.Errorf("token exchange failed: %w", err))
 		return
 	}
 	info, err := rp.Userinfo[*oidc.UserInfo](ctx.Request.Context(), tokens.AccessToken, tokens.TokenType, tokens.IDTokenClaims.GetSubject(), a.Provider)
 	if err != nil {
+		a.tickets.Release(ticket.State, ticket.ClaimID, "userinfo request failed: "+err.Error())
 		ctx.AbortWithError(http.StatusInternalServerError, fmt.Errorf("failed to get user info: %w", err))
 		return
 	}
 	user, status, resolveErr := a.resolveUser(tokens.IDTokenClaims, info)
 	if resolveErr != nil {
+		a.tickets.Release(ticket.State, ticket.ClaimID, "identity resolution failed: "+resolveErr.Error())
 		ctx.AbortWithError(status, resolveErr)
 		return
 	}
-	client, err := a.createClient(session.ClientName, user.ID)
+	client, err := a.createClient(ticket.ClientName, user.ID)
 	if err != nil {
+		a.tickets.Release(ticket.State, ticket.ClaimID, "client creation failed: "+err.Error())
+		ctx.AbortWithError(http.StatusInternalServerError, err)
+		return
+	}
+	if _, err := a.tickets.Complete(ticket.State, ticket.ClaimID, oidcReceipt{UserID: user.ID, ClientID: client.ID}); err != nil {
 		ctx.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
@@ -610,14 +645,6 @@ func (a *OIDCAPI) createClient(name string, userID uint) (*model.Client, error) 
 	}
 	client.Token = tokenPrivate
 	return client, nil
-}
-
-func (a *OIDCAPI) popPendingSession(key string) (*pendingOIDCSession, bool) {
-	session, ok := a.pendingSessions.Pop(key)
-	if ok && time.Since(session.CreatedAt) < pendingSessionMaxAge {
-		return session, true
-	}
-	return nil, false
 }
 
 func (a *OIDCAPI) resolvePermission(idTokenClaims, userInfoClaims map[string]any) (bool, int, error) {
